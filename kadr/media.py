@@ -10,9 +10,11 @@ def probe(path):
     v = next((s for s in d.get('streams', []) if s['codec_type'] == 'video'), None)
     if v is None:
         raise ValueError(f'в {path} нет видеодорожки')
-    num, den = map(int, v.get('avg_frame_rate', v['r_frame_rate']).split('/'))
+    rate = v.get('avg_frame_rate', v['r_frame_rate'])
+    num, den = map(int, rate.split('/'))
     if not num:
-        num, den = map(int, v['r_frame_rate'].split('/'))
+        rate = v['r_frame_rate']
+        num, den = map(int, rate.split('/'))
     dur = float(v.get('duration') or d['format']['duration'])
     w, h = int(v['width']), int(v['height'])
     # a phone films upright into a frame stored on its side, with a note to turn it; ffmpeg turns it when it reads, so the
@@ -20,8 +22,23 @@ def probe(path):
     turn = next((float(sd['rotation']) for sd in v.get('side_data_list') or [] if 'rotation' in sd), float((v.get('tags') or {}).get('rotate', 0) or 0))
     if round(abs(turn)) % 180 == 90:
         w, h = h, w
-    return dict(w=w, h=h, fps=num / den, duration=dur,
+    return dict(w=w, h=h, fps=num / den, rate=rate, duration=dur,
                 audio=any(s['codec_type'] == 'audio' for s in d.get('streams', [])))
+
+
+def cfr(path):
+    """an ffmpeg filter that hands frames out at exactly the clip's average rate: frame n is the picture at n/fps.
+    Phones and screen recorders write variable-rate files (a screen recording only stores a frame when the screen
+    changed; an exported clip may say 120 fps over frames 1/30 s apart). Raw output otherwise follows the declared
+    rate: frames came duplicated or dropped, and a reader that counts them at the average rate played the clip
+    slower, in jerks (a 120/30 clip at a quarter of its speed, four copies of each frame)."""
+    return f"fps={probe(path)['rate']}:round=near"
+
+
+def cfr_args(path):
+    # with -copyts the fps filter keeps the source's own clock, so after a seek the first frame out is the one on the
+    # grid point n/fps — an output `-r` restarted the clock at the seek and doubled the first frame (one frame late)
+    return ['-copyts', '-vf', cfr(path), '-fps_mode', 'passthrough']
 
 
 class VideoReader:
@@ -37,7 +54,7 @@ class VideoReader:
     def _start(self, n):
         self.close()
         ss = max(0.0, (n - 0.5) / self.fps)                  # frames with pts ≥ ss → the first one out is frame n
-        self.proc = subprocess.Popen(['ffmpeg', '-v', 'error', '-ss', f'{ss:.6f}', '-protocol_whitelist', 'file,pipe', '-i', self.path, '-an', '-f', 'rawvideo',
+        self.proc = subprocess.Popen(['ffmpeg', '-v', 'error', '-ss', f'{ss:.6f}', '-protocol_whitelist', 'file,pipe', '-i', self.path, '-an', *cfr_args(self.path), '-f', 'rawvideo',
                                       '-pix_fmt', 'rgb24', '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      bufsize=self.w * self.h * 3 * 2)
         self.next = n

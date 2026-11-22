@@ -90,8 +90,7 @@ def run(src, what='person', point=None, out=None):
         from .media import probe
         p = probe(src)
         w, h = p['w'], p['h']
-        rate = subprocess.run(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-select_streams', 'v:0', '-show_entries', 'stream=r_frame_rate', '-of', 'csv=p=0', src],
-                              capture_output=True, text=True).stdout.strip().split(',')[0] or str(p['fps'])
+        rate = p['rate']                                     # the matte has the reader's frames: one per 1/avg-rate (media.cfr)
     cmd = exe + [str(w), str(h), what] + ([str(int(point[0])), str(int(point[1]))] if point else [])
     if still:
         r = subprocess.run(cmd, input=feed, capture_output=True)
@@ -104,7 +103,8 @@ def run(src, what='person', point=None, out=None):
             Image.frombytes('L', (w, h), r.stdout).save(out)
     else:
         tmp = out + '.part.mp4'
-        dec = subprocess.Popen(['ffmpeg', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-i', src, '-an', '-f', 'rawvideo', '-pix_fmt', 'bgra', '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        from .media import cfr_args
+        dec = subprocess.Popen(['ffmpeg', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-i', src, '-an', *cfr_args(src), '-f', 'rawvideo', '-pix_fmt', 'bgra', '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         cut = subprocess.Popen(cmd, stdin=dec.stdout, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         enc = subprocess.Popen(['ffmpeg', '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'gray', '-s', f'{w}x{h}', '-r', rate, '-i', '-', '-c:v', 'libx264',
                                 '-crf', '12', '-pix_fmt', 'gray', tmp], stdin=cut.stdout, stderr=subprocess.PIPE)

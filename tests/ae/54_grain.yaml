@@ -1,0 +1,6 @@
+# AE 54: film grain that lives — the same picture clean, with fine mono grain, and with coarser colour grain hidden in the shadows
+film: {size: [720, 400], fps: 25, duration: 1, background: "#202020"}
+layers:
+  - {id: a, type: image, src: map.png, size: [220, 170], position: [125, 200]}
+  - {id: b, type: image, src: map.png, size: [220, 170], position: [360, 200], effects: [{type: grain, amount: 0.08, size: 1.4, color: 0}]}
+  - {id: c, type: image, src: map.png, size: [220, 170], position: [595, 200], scale: 1.1, effects: [{type: grain, amount: 0.12, size: 2.6, color: 0.6, gamma: 2}]}

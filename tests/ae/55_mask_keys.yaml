@@ -1,0 +1,8 @@
+# AE 55: a rectangle mask with keys — a line of text opened word by word (subtitles that follow the voice), a plate growing under it
+film: {size: [720, 400], fps: 25, duration: 2, background: "#1b1b1b"}
+layers:
+  - {id: plate, type: shape, shape: rect, fill: "#bd2919", position: [150, 170], size: {0.2: [0, 64], 0.5: [170, 64], 0.9: [170, 64], 1.2: [420, 64], ease: inOutCubic}}
+  - {id: line, type: text, text: "слово за словом", font: Inter, size: 46, color: "#ffffff", position: [360, 200],
+     mask: {0.2: [160, 160, 162, 240], 0.5: [160, 160, 330, 240], 0.9: [160, 160, 330, 240], 1.2: [160, 160, 580, 240], ease: inOutCubic}}
+  - {id: curve, type: text, text: "кривая", font: Inter, size: 46, color: "#ffffff", position: [360, 320],
+     mask: {shape: ellipse, size: [200, 70], position: [260, 285]}}

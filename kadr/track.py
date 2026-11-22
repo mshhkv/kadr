@@ -293,7 +293,7 @@ def frames(path, i0, i1, long_side):
     """gray frames i0 … i1 of the clip, the long side at most `long_side` px → (array (n, h, w) uint8 kept in a file
     on disk, S: clip px → these px as a 3×3 matrix, the file to remove afterwards)"""
     import tempfile
-    from .media import probe
+    from .media import cfr, probe
     p = probe(path)
     k = min(1.0, long_side / max(p['w'], p['h']))
     w, h = max(16, int(round(p['w'] * k / 2)) * 2), max(16, int(round(p['h'] * k / 2)) * 2)
@@ -301,7 +301,7 @@ def frames(path, i0, i1, long_side):
     tmp = tempfile.NamedTemporaryFile(prefix='kadr_track_', suffix='.gray', delete=False)
     tmp.close()
     out = np.memmap(tmp.name, np.uint8, 'w+', shape=(n, h, w))
-    proc = subprocess.Popen(['ffmpeg', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-i', path, '-an', '-vf', f'scale={w}:{h}:flags=area,format=gray', '-frames:v', str(i1 + 1),
+    proc = subprocess.Popen(['ffmpeg', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-i', path, '-an', '-copyts', '-fps_mode', 'passthrough', '-vf', cfr(path) + f',scale={w}:{h}:flags=area,format=gray', '-frames:v', str(i1 + 1),
                              '-f', 'rawvideo', '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=w * h * 4)
     got = 0
     for i in range(i1 + 1):
@@ -512,10 +512,10 @@ def find_cuts(path):
     Each frame is made small and compared with the one before: a cut is a difference several times what the frames
     around it differ by (a pan or a zoom changes every frame about as much — a cut is one frame apart from its
     neighbours), and large in itself"""
-    from .media import probe
+    from .media import cfr, probe
     p = probe(path)
     w, h = 64, 36
-    proc = subprocess.Popen(['ffmpeg', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-i', path, '-an', '-vf', f'scale={w}:{h}:flags=area,format=gray', '-f', 'rawvideo', '-'],
+    proc = subprocess.Popen(['ffmpeg', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-i', path, '-an', '-copyts', '-fps_mode', 'passthrough', '-vf', cfr(path) + f',scale={w}:{h}:flags=area,format=gray', '-f', 'rawvideo', '-'],
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=w * h * 64)
     raw = np.frombuffer(proc.stdout.read(), np.uint8)
     proc.wait()

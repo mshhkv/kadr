@@ -69,7 +69,7 @@
 | 27 | LUT (.cube) | ✅ | эффект `lut` (файл .cube, 3D) · `27_lut` | — |
 | 28 | Glow с порогом яркости (Deep Glow, Optical Glow) | ✅ | `glow` (простое) и `bloom` — порог яркости, три радиуса, экран · `28_bloom` | — |
 | 29 | Блики и засветки (Optical Flares, Light Leaks) | ✅ | слои `flare` и `light_leak` (рисует шейдер, кладутся `blend: screen`) · `29_flare_leak` | — |
-| 30 | Виньетка, зерно, пыль плёнки | ✅ | `gradient`, `noise` с наложением, `dust` | — |
+| 30 | Виньетка, зерно, пыль плёнки | ✅ | `gradient`, `noise` с наложением (неподвижная фактура), живое зерно — эффект `grain` (`54_grain`), `dust` | — |
 | 31 | Хроматическая аберрация, RGB split | ✅ | эффект `rgb_split` (плоский и «от объектива») · `31_rgb_split` | — |
 
 ## Искажения и стилизация (класс Sapphire, Universe, CC)

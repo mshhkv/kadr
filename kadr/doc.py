@@ -53,7 +53,7 @@ PATH_ITEM = {'shape', 'size', 'radius', 'points', 'd', 'closed', 'at', 'op', 'te
              'align', 'line_height', 'along', 'along_offset'}   # what an item of a shape's `paths` may say
 GRADE = ('contrast', 'saturation', 'sepia', 'brightness', 'gamma', 'balance')
 EASES = {'linear', 'in', 'out', 'inOut', 'hold', 'inQuad', 'outQuad', 'inOutQuad', 'inCubic', 'outCubic', 'inOutCubic',
-         'inQuart', 'outQuart', 'inOutQuart', 'inExpo', 'outExpo', 'inOutExpo'}
+         'inQuart', 'outQuart', 'inOutQuart', 'inExpo', 'outExpo', 'inOutExpo', 'inBack', 'outBack', 'inOutBack'}
 EASE_POW = re.compile(r'^(in|out|inOut)Pow(\d+(?:\.\d+)?)$')       # inPow2.4: Remotion Easing.in(Easing.poly(2.4))
 
 
@@ -131,6 +131,20 @@ def expo(u, side):
     return expo(2 * u, 'in') / 2 if u < 0.5 else 0.5 + expo(2 * u - 1, 'out') / 2
 
 
+_BK = 1.70158
+
+
+def back(u, side):
+    """overshoot ease (AE «Back», easings.net): goes ~10 % past the end and settles; in — pulls back first"""
+    if side == 'in':
+        return (_BK + 1) * u ** 3 - _BK * u ** 2
+    if side == 'out':
+        v = u - 1
+        return 1 + (_BK + 1) * v ** 3 + _BK * v ** 2
+    c = _BK * 1.525
+    return ((2 * u) ** 2 * ((c + 1) * 2 * u - c)) / 2 if u < 0.5 else ((2 * u - 2) ** 2 * ((c + 1) * (2 * u - 2) + c) + 2) / 2
+
+
 def ease(u, kind):
     """named curves (Remotion/AE: in/out/inOut × Quad/Cubic, CSS in/out/inOut) or [x1, y1, x2, y2] — a bezier like AE's velocity handles"""
     if isinstance(kind, (list, tuple)):
@@ -141,6 +155,8 @@ def ease(u, kind):
         return 0.0
     if kind in ('inExpo', 'outExpo', 'inOutExpo'):
         return expo(u, {'inExpo': 'in', 'outExpo': 'out', 'inOutExpo': 'inOut'}[kind])
+    if kind in ('inBack', 'outBack', 'inOutBack'):
+        return back(u, kind[:-4])
     m = EASE_POW.match(kind) if kind not in POW and kind not in BEZ else None
     if m or kind in POW:
         side, p = (m[1], float(m[2])) if m else POW[kind]
@@ -309,6 +325,24 @@ class Prop:
         return [k[0] for k in self.keys] if self.keys else []
 
 
+def _time_keys(d):
+    """{time: value, …, ease} — keys of an animated property (a rectangle mask moving: {0: [x0, y0, x1, y1], 1: […]}),
+    not a mask drawn as a curve ({d | shape | paths…}): every key a number, a word: / beat: time or ease"""
+    def is_time(k):
+        if isinstance(k, (int, float)):
+            return True
+        if not isinstance(k, str):
+            return False
+        if k == 'ease' or k.startswith(('word:', 'beat:')):
+            return True
+        try:
+            float(k)
+            return True
+        except ValueError:
+            return False
+    return bool(d) and all(is_time(k) for k in d) and any(k != 'ease' for k in d)
+
+
 class Film:
     """a film document; `data` + `parent` make a nested composition (a comp layer): it shares the parent's words,
     fps, root and style, and has its own size and layers"""
@@ -407,7 +441,7 @@ class Film:
         listed, masks = [], {}
         for i, L in enumerate(shot_layers + (raw.get('layers') or [])):
             lid = str(L.get('id', f'layer{i}'))
-            if isinstance(L.get('mask'), dict):                # a mask drawn as a curve: a hidden shape that is the layer's matte
+            if isinstance(L.get('mask'), dict) and not _time_keys(L['mask']):   # a mask drawn as a curve: a hidden shape that is the layer's matte
                 L, shape = self.curve_mask(lid, L)
                 masks[shape['id']] = lid
                 listed += [(lid, L), (shape['id'], shape)]
@@ -648,6 +682,11 @@ class Film:
             e = default
             if isinstance(x, dict):
                 e, x = x.get('ease', default), x.get('v')
+                if isinstance(e, list):
+                    e = tuple(map(float, e))
+                elif e not in EASES and not EASE_POW.match(str(e)):
+                    self.issue('error', f'неизвестный ease «{e}» на ключе {k}', where, e, EASES)
+                    e = default
             keys.append((self.time(k, where), val(x), e))
         keys.sort(key=lambda k: k[0])
         for a, b in zip(keys, keys[1:]):

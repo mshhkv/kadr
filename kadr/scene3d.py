@@ -79,6 +79,7 @@ from struct import error as struct_error
 import numpy as np
 from PIL import Image
 
+KEY_LATE = 6e-4       # how late a document key reads (doc.Prop.at: `t + 6e-4`): a sample before a cut stops this much earlier
 DATA = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data')
 _tls = threading.local()
 
@@ -766,9 +767,14 @@ class Scene:
         S = max(1, min(256, int(samples or K['spp'])))
         shutter = K['shutter'] / fps
         ts = [t + (i + .5) / S * shutter for i in range(S)] if not still else [t] * S
-        for c in cuts or ():                                   # no sample of a frame is taken from beyond a cut inside it
-            if t < c:
-                ts = [min(x, c - 1e-6) for x in ts]
+        # no sample of a frame is taken from beyond a cut inside it. A key reads 0.6 ms late (Prop.at: keys are written
+        # rounded to 1 ms), so a sample held at c − 1 µs read the next shot's keys already: on the frame a cut fell into,
+        # every sample past c − 0.6 ms showed the new shot and the frame came out as both shots at once (a ghost frame).
+        # The samples stop where their keys still read the old shot; a cut within that same 0.6 ms of
+        # the frame's own time belongs to the frame (it reads the new shot whole, as before)
+        for c in cuts or ():
+            if t + KEY_LATE < c:
+                ts = [min(x, c - KEY_LATE - 1e-6) for x in ts]
         P, Q, Sc = np.repeat(self.p0[None], S, 0), np.repeat(self.q0[None], S, 0), np.repeat(self.s0[None], S, 0)
         vis = np.repeat(self.vis0[None], S, 0)
         mcol = np.array([m['color'] + [m['opacity'], m['emissiveIntensity']] for m in J['mats']], float).reshape(-1, 5)

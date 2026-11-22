@@ -2526,21 +2526,50 @@ class Fx:
 
 
 def svg_path(d):
-    """SVG path data (M L H V C Q Z, absolute and relative) → skia.Path"""
+    """SVG path data (M L H V C S Q T A Z, absolute and relative) → skia.Path. S and T, the smooth curves, take their
+    first control point as the reflection of the last curve's (SVG's own rule); before them the parser ran the numbers
+    on as the previous command and fell over at the end of the list"""
     import skia
-    toks = re.findall(r'[MmLlHhVvCcQqAaZz]|-?\d*\.?\d+(?:e-?\d+)?', d)
+    toks = re.findall(r'[MmLlHhVvCcSsQqTtAaZz]|-?\d*\.?\d+(?:e-?\d+)?', d)
     p, i, cmd, x, y, sx, sy = skia.Path(), 0, None, 0.0, 0.0, 0.0, 0.0
     num = lambda: float(toks.pop(0))
+    lastc, lastq = None, None                                  # the last cubic / quadratic control point, for S / T
     while toks:
         if re.match(r'[A-Za-z]', toks[0]):
             cmd = toks.pop(0)
             if cmd in 'Zz':
                 p.close()
                 x, y = sx, sy
+                lastc = lastq = None
                 continue
+        if cmd is None or len(toks) < {'M': 2, 'L': 2, 'H': 1, 'V': 1, 'C': 6, 'S': 4, 'Q': 4, 'T': 2, 'A': 7}.get(cmd.upper(), 1):
+            break                                              # numbers left over: the path ends where it can
         rel = cmd.islower()
         c = cmd.upper()
         ox, oy = (x, y) if rel else (0.0, 0.0)
+        if c == 'S':
+            rx_, ry_ = (2 * x - lastc[0], 2 * y - lastc[1]) if lastc else (x, y)
+            x2, y2, x3, y3 = ox + num(), oy + num(), ox + num(), oy + num()
+            p.cubicTo(rx_, ry_, x2, y2, x3, y3)
+            x, y, lastc, lastq = x3, y3, (x2, y2), None
+            continue
+        if c == 'T':
+            qx, qy = (2 * x - lastq[0], 2 * y - lastq[1]) if lastq else (x, y)
+            x2, y2 = ox + num(), oy + num()
+            p.quadTo(qx, qy, x2, y2)
+            x, y, lastq, lastc = x2, y2, (qx, qy), None
+            continue
+        if c == 'C':
+            x1, y1, x2, y2, x3, y3 = ox + num(), oy + num(), ox + num(), oy + num(), ox + num(), oy + num()
+            p.cubicTo(x1, y1, x2, y2, x3, y3)
+            x, y, lastc, lastq = x3, y3, (x2, y2), None
+            continue
+        if c == 'Q':
+            x1, y1, x2, y2 = ox + num(), oy + num(), ox + num(), oy + num()
+            p.quadTo(x1, y1, x2, y2)
+            x, y, lastq, lastc = x2, y2, (x1, y1), None
+            continue
+        lastc = lastq = None
         if c == 'M':
             x, y = ox + num(), oy + num()
             p.moveTo(x, y)
