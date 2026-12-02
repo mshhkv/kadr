@@ -175,15 +175,23 @@ def info(film: str) -> str:
 
 
 @mcp.tool()
-def render(film: str, out: str, hw: bool = False, draft: bool = False, start: str = '', end: str = '', alpha: bool = False) -> str:
+def render(film: str, out: str, hw: bool = False, draft: bool = False, start: str = '', end: str = '', alpha: bool = False,
+           patch: str = '', was: str = '', remix: bool = False) -> str:
     """The whole film (or start..end) to an mp4 in the background — kadr render --gpu. hw: this machine's hardware encoder (the Mac's HEVC:
     as good as x264 medium, almost no CPU, twice the file; x264 where Kadr knows none); draft: x264 veryfast. alpha: with transparency, for laying
     over other footage in an editor — the film's `background` is left out, out must be .mov (ProRes 4444), .webm (VP9)
-    or a folder pattern dir/%05d.png. Returns a job id for render_status."""
+    or a folder pattern dir/%05d.png. Returns a job id for render_status.
+    patch: a finished render of this film — only the frames that changed since are drawn again and put into it (a picture
+    swapped in one scene: seconds instead of a whole render); the result goes to out, the finished file is not touched.
+    The window is found from the layer list every render writes into its file (or from `was`: the older document;
+    or start/end by hand); the sound is the finished file's (remix: mixed again). The report says which frames were
+    redrawn and checks the joints, the frame count and that the rest is the old file packet for packet."""
     film = os.path.abspath(os.path.expanduser(film))
     out = _out(out, ('.mp4', '.mov', '.webm', '.png'))
     cmd = [sys.executable, '-m', 'kadr', 'render', film, '-o', out, '--gpu'] + (['--hw'] if hw else []) + (['--draft'] if draft else [])
     cmd += (['--from', start] if start else []) + (['--to', end] if end else []) + (['--alpha'] if alpha else [])
+    if patch:
+        cmd += ['--patch', os.path.abspath(os.path.expanduser(patch))] + (['--was', os.path.abspath(os.path.expanduser(was))] if was else []) + (['--remix'] if remix else [])
     log = tempfile.NamedTemporaryFile('w', prefix='kadr_render_', suffix='.log', delete=False)
     p = subprocess.Popen(cmd, stdout=log, stderr=subprocess.STDOUT, cwd=tempfile.gettempdir(), env={**os.environ, 'PYTHONSAFEPATH': '1'})   # not in the film's folder: nothing there is to be imported
     job = f'r{len(_jobs) + 1}'
@@ -203,6 +211,10 @@ def render_status(job: str) -> str:
         return f'идёт {time.time() - t0:.0f} с: {last[0]}'
     if p.returncode:
         return f'ошибка (код {p.returncode}):\n{text[-1500:]}'
+    lines = text.replace('\r', '\n').splitlines()
+    k = next((i for i, ln in enumerate(lines) if 'перерисовано' in ln), None)
+    if k is not None:                                          # a patch: its whole report (what was redrawn, the checks)
+        return 'готово: ' + '\n'.join(lines[k:])
     return f'готово: {last[0]}'
 
 

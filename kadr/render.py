@@ -980,6 +980,15 @@ class Renderer:
         self._ins = np.array([L['in'] for L in live], np.float64)
         self._outs = np.array([L['out'] for L in live], np.float64)
 
+    def fresh(self):
+        """forget what was kept for the frames drawn so far (pictures resized to the size they showed at, the
+        still underlay, shadows, comps): a block of a render begins as if nothing had been drawn before it. A still
+        picture is resized once, 15 % larger, and kept while it fits — so what was kept depended on the block a worker
+        drew before, and the same frame came out up to 24 of 255 apart with another split of the blocks between
+        workers (02.12.2026: a block drawn again alone, for `render --patch`, did not match the whole render). The
+        decoded source pictures stay: they do not depend on how they were shown"""
+        self._grad, self._tcache, self._plates, self._shadows, self._comps = {}, {}, {}, {}, {}
+
     def order(self, t):
         """document order; each consecutive run of 3D layers is sorted far → near"""
         out, run = [], []

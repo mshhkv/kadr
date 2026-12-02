@@ -113,6 +113,10 @@ class GpuRenderer(Renderer):
         self._comp_still = {}                                  # comp id → (layers on, its picture) while all stand still
         self._thread = _here()                                 # what it puts on the GPU lives on this thread's device
 
+    def fresh(self):
+        super().fresh()
+        self._gplates, self._comp_still = {}, {}
+
     # ---------- frames ----------
     def frame_gpu(self, t):
         if _here() is not self._thread:                        # said in words: the core itself dies here («non-existent resource»)

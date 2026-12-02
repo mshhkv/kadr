@@ -36,6 +36,7 @@ kadr check  examples/hello/film.yaml                 # the report: what is wrong
 kadr frame  examples/hello/film.yaml --at 2.2 -o frame.png --gpu
 kadr sheet  examples/hello/film.yaml --at 0.5 1.5 3 -o sheet.png --gpu
 kadr render examples/hello/film.yaml --gpu -o hello.mp4
+kadr render examples/hello/film.yaml --gpu --patch hello.mp4 -o hello2.mp4   # after an edit: only the changed frames, put into the finished file
 kadr scene  examples/figures/scene.yaml -o views.jpg       # a 3D scene from six sides, and what cannot be right in it
 kadr catalog effects                                       # everything a document may say
 ```

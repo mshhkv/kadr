@@ -39,6 +39,7 @@ What goes where:
    | `kadr/effects.py`, `kadr/effects_gpu.py`, `kadr/shaders/` | effects, on both renderers |
    | `kadr/check.py`, `kadr/scenecheck.py` | what `kadr check` and `kadr scene` find wrong |
    | `kadr/cli.py`, `kadr/serve.py` | the commands and the MCP server |
+   | `kadr/patch.py` | `render --patch`: the layer list a render writes into its file; redrawing only the changed blocks |
    | `kadr/plugins.py`, `kadr/styles/base.py` | plugins: styles, elements, layer types, effects |
    | `kadr/safe.py` | what a formula may do — the security gate |
    | `tests/ae/` | one small film and one suite per technique |

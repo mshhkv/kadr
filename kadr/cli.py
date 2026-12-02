@@ -145,6 +145,7 @@ def _block(job):
     """render frames [i0, i1) in order (footage is read forward, no re-seeking) and encode them as one H.264 piece"""
     i0, i1, out, crf, preset = job
     film = _worker_film()
+    film.fresh()                                   # a block does not depend on the blocks this worker drew before (Renderer.fresh)
     f = film.f
     if preset.startswith('alpha'):                 # over nothing: a piece with transparency (ProRes 4444, VP9) or PNG files
         kind = preset.split(':', 1)[1]
@@ -199,8 +200,26 @@ def _block(job):
     return i1 - i0
 
 
+def render_jobs(a, film, jobs, total):
+    """the pieces `jobs` drawn and encoded by a pool of workers (processes; with --gpu --lite threads of one)"""
+    done = 0
+    os.environ['PYTHONSAFEPATH'] = '1'               # the workers: no module is ever taken from the current folder (a film's own folder may be a stranger's)
+    with (ThreadPool if a.gpu and a.lite else Pool)(a.jobs, initializer=_init, initargs=(film.path, a.gpu)) as pool:
+        for n in pool.imap(_block, jobs):
+            done += n
+            print(f'\r{done}/{total} кадров', end='', file=sys.stderr, flush=True)
+
+
 def cmd_render(a, film):
     from .audio import mix, SR, LIMITER
+    if getattr(a, 'patch', None):                  # only the frames that changed, put into the finished file (kadr/patch.py)
+        if not a.fg:
+            try:
+                os.nice(10)
+            except (OSError, AttributeError):
+                pass
+        from .patch import run
+        return run(a, film)
     hw = hw_encoder() if a.hw and not a.alpha else None        # the hardware encoder of this machine, if Kadr knows one that works here
     if a.hw and not a.alpha and hw is None:                    # none: x264, said aloud
         print('kadr render --hw: аппаратного кодера, который Kadr знает, на этой машине нет — кодирую x264 (как добавить кодер своей видеокарты: AGENTS.md, «Windows and Linux»)',
@@ -230,12 +249,7 @@ def cmd_render(a, film):
         os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
     piece = lambda b: a.out if (a.alpha and ext == '.png') else os.path.join(tmp, f'{b:07}{ext if a.alpha else ".mp4"}')
     jobs = [(b, min(b + BLOCK, i1), piece(b), a.crf, f'alpha:{ext}' if a.alpha else 'hw' if hw else 'veryfast' if a.draft else a.preset) for b in range(i0, i1, BLOCK)]
-    done = 0
-    os.environ['PYTHONSAFEPATH'] = '1'               # the workers: no module is ever taken from the current folder (a film's own folder may be a stranger's)
-    with (ThreadPool if a.gpu and a.lite else Pool)(a.jobs, initializer=_init, initargs=(film.path, a.gpu)) as pool:
-        for n in pool.imap(_block, jobs):
-            done += n
-            print(f'\r{done}/{i1 - i0} кадров', end='', file=sys.stderr, flush=True)
+    render_jobs(a, film, jobs, i1 - i0)
     if a.alpha and ext == '.png':
         shutil.rmtree(tmp, ignore_errors=True)
         print(f'\r{a.out}: {i1 - i0} кадров с прозрачностью за {time.time() - t0:.1f} с', file=sys.stderr)
@@ -249,6 +263,11 @@ def cmd_render(a, film):
         cmd += ['-f', 'f32le', '-ac', '2', '-ar', str(SR), '-i', wav, '-map', '0:v', '-map', '1:a', '-filter:a', LIMITER + ',apad',
                 '-c:a', 'libopus' if ext == '.webm' else 'aac', '-b:a', '256k', '-shortest']   # the sound padded with silence: the video sets the end (it is
                                                               # up to a frame longer than a duration kept to 3 decimals)
+    try:                                           # what each layer is and when it is on: `render --patch` redraws only what changed
+        from .patch import manifest, pack
+        cmd += ['-metadata', 'comment=' + pack(manifest(film, dict(crf=a.crf, preset=jobs[0][4] if jobs else a.preset, gpu=bool(a.gpu)), i0))]
+    except Exception as e:                         # (never a reason for a render to fail)
+        print(f'\nkadr render: опись слоёв для --patch не записана: {e}', file=sys.stderr)
     cmd += ['-c:v', 'copy', *(['-tag:v', hw[1]] if hw else []), *([] if ext == '.webm' else ['-movflags', '+faststart']), a.out]
     subprocess.run(cmd, check=True)
     shutil.rmtree(tmp, ignore_errors=True)
@@ -607,6 +626,10 @@ def main(argv=None):
     r.add_argument('--gpu', action='store_true', help='пиксели на видеокарте (kadr_core)')
     r.add_argument('--fg', action='store_true', help='обычный приоритет процессора вместо nice 10 (по умолчанию рендер уступает плееру и звуку)')
     r.add_argument('--lite', action='store_true', help='с --gpu: один процесс в 2 потока — на треть меньше памяти, примерно на 20 %% медленнее')
+    r.add_argument('--patch', metavar='готовый.mp4', help='перерисовать только изменившиеся кадры и вклеить их в этот готовый файл (он не меняется; итог — в -o). '
+                   'Окно — по описи слоёв в файле, по --was или по --from/--to; звук — из готового файла')
+    r.add_argument('--was', metavar='старый.yaml', help='с --patch: с каким документом сравнивать (если в готовом файле нет описи слоёв)')
+    r.add_argument('--remix', action='store_true', help='с --patch: свести звук движком заново, а не брать из готового файла')
     f = sub.add_parser('frame', help='один кадр в PNG')
     f.add_argument('film'); f.add_argument('--at', required=True); f.add_argument('-o', '--out', default='frame.png')
     f.add_argument('--gpu', action='store_true', help='на видеокарте (kadr_core)')
