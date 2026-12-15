@@ -356,6 +356,8 @@ def run(film, strict=False):
                 if (y - x + 1) / fps < 0.2:                    # letters crossing for a frame or two as one text leaves and the next arrives
                     continue
                 at(x, y, f'{a} × {b}', 'текстовые слои перекрываются', kind='наложение надписей')
+    from . import popcheck                                     # an element that shows up in one frame before it moves, one that jumps (kadr/popcheck.py)
+    popcheck.run(film, at, shown, bbox, styled)
     for L in film.layers:                                      # a picture bent by pins: folds, thinning, jumps (kadr/puppet.py)
         if L['type'] == 'puppet':
             from . import puppet

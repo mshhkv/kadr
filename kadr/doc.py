@@ -6,7 +6,7 @@ import yaml
 TRANS = {'fade_in', 'fade_out', 'wipe_in', 'wipe_out'}
 COMMON = {'id', 'type', 'position', 'z', 'scale', 'opacity', 'in', 'out', 'blend', 'rotation', 'blur', 'shadow', 'mask', 'filter',
           'matte', 'effects', 'parent', 'anchor', 'skew', 'rotation_x', 'rotation_y', 'perspective', 'perspective_origin', 'backface',
-          'corner_pin', 'blur_space', 'visible', 'echo', 'posterize'} | TRANS
+          'corner_pin', 'blur_space', 'visible', 'echo', 'posterize', 'pop'} | TRANS
 MATTES = ('alpha', 'alpha_inverted', 'luma', 'luma_inverted')
 BLENDS = {'normal', 'multiply', 'screen', 'overlay', 'soft-light', 'add', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light',
           'difference', 'exclusion', 'subtract', 'hue', 'saturation', 'color', 'luminosity',
@@ -796,6 +796,7 @@ class Film:
             if k not in GRADE or k == 'balance':
                 self.issue('error', f'filter.{k}: есть brightness, contrast, saturation, sepia, gamma', lid, k, GRADE)
         out['opacity'] = self.prop(L.get('opacity', 1), f'{lid}.opacity')
+        out['pop'] = L.get('pop')                              # «ok»: showing up in one frame is by design (a flash, logo letters): kadr check does not report it
         mt = L.get('matte')                                    # track matte: another layer's alpha or brightness
         if mt is not None:
             mt = {'src': str(mt)} if not isinstance(mt, dict) else {'src': str(mt.get('src', mt.get('layer', ''))), 'mode': mt.get('mode', 'alpha')}
