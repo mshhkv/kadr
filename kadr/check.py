@@ -3,7 +3,7 @@ import math
 import numpy as np
 from .doc import Issue
 from .media import probe
-from .render import bbox, place, content_size, shape_path, text_ink_y, text_of, phrase_at
+from .render import bbox, place, content_size, shape_path, text_ink_y, text_of, phrase_at, layout_args
 
 SAFE = 0.05            # title-safe margin, share of the frame
 READ_SPEED = 20.0      # px per frame above which moving text is hard to read
@@ -90,6 +90,23 @@ def run(film, strict=False):
             if miss:
                 issues.append(Issue('warn', 'в шрифте ' + L['font'].split('#')[0] + ' нет знаков ' + ', '.join(f'«{c}» (U+{ord(c):04X})' for c in miss[:8])
                                     + ' — на их месте будет пустой прямоугольник. Дайте запасной шрифт списком (font: [свой, Inter-Regular]) или замените знак', L['id']))
+
+    def paragraph_overflow(L):                                 # a paragraph box lower than its lines: the lines below its bottom are not drawn
+        pb = L.get('box') if L['type'] == 'text' else None
+        if pb is None or pb[1] is None or L.get('text_expr') is not None or not isinstance(L.get('text'), str):
+            return
+        from .render import text_lines
+        try:
+            _, rows, _ = text_lines(L['font'], L['size'], L['text'], *layout_args(L))
+        except (OSError, ValueError):
+            return
+        step = L['line_height'] * L['size']
+        need = step * len(rows)
+        if need > pb[1] + 0.5:
+            issues.append(Issue('error', f'текст не влез в рамку box {pb[0]:g}×{pb[1]:g}: {len(rows)} строк по {step:g} px = {need:g} px, '
+                                         f'видно {int((pb[1] + 0.5) // step)} — нижние строки срезаны (в Figma они вылезли бы за рамку). Увеличьте высоту box (или auto), ширину, или сократите текст', L['id']))
+    for L_ in film.layers:
+        paragraph_overflow(L_)
 
     PART = {'label': 'подпись', 'src': 'источник', 'spname': 'имя в плашке', 'spsub': 'подпись в плашке', 'spbar': 'полоса плашки',
             'st1': 'штамп', 'st2': 'штамп, вторая строка', 'stline': 'штамп, линия', 'paper': 'бумага', 'ghost': 'номер главы',
@@ -189,7 +206,7 @@ def run(film, strict=False):
         try:
             if L['type'] == 'text':
                 txt = text_of(L, t)
-                y = text_ink_y(L['font'], L['size'], txt, L['align'], L['line_height'], L['tracking'], L.get('features', '')) if txt.strip() else None
+                y = text_ink_y(L['font'], L['size'], txt, *layout_args(L)) if txt.strip() else None
             else:
                 ph = phrase_at(L, t)
                 y = text_ink_y(L['font'], L['size'], ph['text'], 'center', L['line_height']) if ph else None

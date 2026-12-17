@@ -17,12 +17,13 @@ TYPES = {
     'solid': COMMON | {'color', 'size'},
     'image': COMMON | {'src', 'size', 'crop', 'grade', 'flip', 'seq_offset', 'tile', 'tile_scale', 'tile_offset', 'cutout'},
     'video': COMMON | {'src', 'size', 'crop', 'grade', 'flip', 'from', 'speed', 'volume', 'loop', 'until', 'delogo', 'loudness', 'max_gain', 'sound_to', 'audio_filter', 'time', 'frame_blend', 'stabilize', 'stab_of', 'cutout', 'reframe', 'reframe_of'},
-    'text': COMMON | {'text', 'font', 'weight', 'features', 'size', 'color', 'align', 'line_height', 'tracking', 'stroke', 'animate'},
+    'text': COMMON | {'text', 'font', 'weight', 'features', 'size', 'color', 'align', 'line_height', 'tracking', 'stroke', 'animate',
+             'box', 'valign', 'spans'},                 # a paragraph box (wrapping, vertical alignment), styled parts of the text
     'gradient': COMMON | {'kind', 'stops', 'angle', 'center', 'radius', 'size', 'interpolate'},
     'noise': COMMON | {'frequency', 'octaves', 'seed', 'color', 'levels'},
     'shape': COMMON | {'shape', 'size', 'radius', 'points', 'd', 'fill', 'stroke', 'trim', 'arrow', 'anchor', 'closed', 'fill_rule',
                        'text', 'font', 'weight', 'features', 'font_size', 'tracking', 'align', 'line_height', 'along', 'along_offset',
-                       'paths', 'offset', 'repeat'},        # curves as data: kadr/paths.py
+                       'paths', 'offset', 'repeat', 'count', 'ratio'},        # curves as data: kadr/paths.py
     'comp': COMMON | {'layers', 'size', 'time', 'speed', 'background', 'src'},
     'group': COMMON | {'isolate'},                      # a null object: moves, scales, turns its children (parent: id)
     'dust': COMMON | {'count', 'seed', 'color', 'drift', 'sizes', 'alphas'},
@@ -45,12 +46,14 @@ TYPES = {
 }
 from . import safe as _safe
 _safe.ATTRS |= {k for keys in TYPES.values() for k in keys if k.isidentifier()}      # layer("id").anything a layer can have
-FILM_KEYS = {'size', 'fps', 'duration', 'background', 'words', 'audio', 'loudness', 'style', 'root', 'plugins', 'motion_blur', 'vars', 'poses'}
+FILM_KEYS = {'size', 'fps', 'duration', 'background', 'words', 'audio', 'loudness', 'style', 'root', 'plugins', 'motion_blur', 'vars', 'poses', 'dither'}
+SPAN_KEYS = {'match', 'nth', 'underline', 'color', 'font', 'size'}
+UNDERLINE_KEYS = {'thickness', 'offset', 'skip_ink', 'snap', 'color'}
 AUDIO_KEYS = {'id', 'src', 'at', 'from', 'to', 'volume', 'loudness', 'role', 'duck', 'fade_in', 'fade_out', 'audio_filter', 'mute'}
 SIDES = {'left', 'right', 'top', 'bottom'}
 SHADOW = dict(blur=6.0, offset=(0.0, 2.0), opacity=0.7, color=(0, 0, 0))
 PATH_ITEM = {'shape', 'size', 'radius', 'points', 'd', 'closed', 'at', 'op', 'text', 'font', 'weight', 'features', 'font_size', 'tracking',
-             'align', 'line_height', 'along', 'along_offset'}   # what an item of a shape's `paths` may say
+             'align', 'line_height', 'along', 'along_offset', 'count', 'ratio'}   # what an item of a shape's `paths` may say
 GRADE = ('contrast', 'saturation', 'sepia', 'brightness', 'gamma', 'balance')
 EASES = {'linear', 'in', 'out', 'inOut', 'hold', 'inQuad', 'outQuad', 'inOutQuad', 'inCubic', 'outCubic', 'inOutCubic',
          'inQuart', 'outQuart', 'inOutQuart', 'inExpo', 'outExpo', 'inOutExpo', 'inBack', 'outBack', 'inOutBack'}
@@ -390,6 +393,14 @@ class Film:
             raise DocError([Issue('error', 'вставки (comp) вложены глубже 12 — скорее всего вставка включает саму себя', 'film')])
         bg = f.get('background', '#000000')
         self.background = color(bg) if bg is not None else None          # None (a comp's default): transparent
+        # 8-bit output is dithered by ±1 level (render.to_u8): no banding in dark gradients of a video. A design frame
+        # (a post, a slide rebuilt from Figma) wants its flat brand colours exact instead: `dither: false`
+        dt = f.get('dither', parent.dither if parent is not None else True)
+        if not isinstance(dt, bool):
+            self.issue('error', f'film.dither: true (по умолчанию: ±1 уровень шума против полос в градиентах видео) или false '
+                                f'(точные цвета — для макетов и постов), а не «{dt}»', 'film')
+            dt = True
+        self.dither = dt
         self.words = parent.words if parent is not None and not f.get('words') else self.load_words(f.get('words'))
         from . import plugins
         named = [os.path.join(self.dir, os.path.expanduser(str(p))) for p in self._film_plugins]            # next to the document, not under root
@@ -936,9 +947,9 @@ class Film:
             # a video are placed by their middle. `anchor: center` puts a rect / ellipse by its middle too
             an = L.get('anchor', [0, 0])
             if isinstance(an, str):
-                if an != 'center' or out['shape'] not in ('rect', 'ellipse') or out['size'].keys or out['size'].expr is not None:
+                if an != 'center' or out['shape'] not in ('rect', 'ellipse', 'star') or out['size'].keys or out['size'].expr is not None:
                     self.issue('error', f'anchor: «{an}» — у фигуры это [x, y] в её собственных пикселях или слово center '
-                                        f'(только rect и ellipse с постоянным size: точка опоры в середине, position ставит середину)', lid)
+                                        f'(только rect, ellipse и star с постоянным size: точка опоры в середине, position ставит середину)', lid)
                     an = [0, 0]
                 else:
                     an = [out['size'].value[0] / 2, out['size'].value[1] / 2]
@@ -1191,8 +1202,10 @@ class Film:
             out['size'] = float(L.get('size', 48 if t == 'text' else 44))
             out['color'] = color(L.get('color', '#ffffff'))
             out['align'] = L.get('align', 'center')
-            out['line_height'] = float(L.get('line_height', 1.2))
+            out['line_height'] = self.line_height(L.get('line_height', 1.2), out['size'], lid)
             out['tracking'] = float(L.get('tracking', 0))
+            if t == 'text':
+                self.paragraph(L, out, lid)
             st = L.get('stroke')
             out['stroke'] = dict(width=float(st if not isinstance(st, dict) else st.get('width', 2))) if st else None
             if t == 'captions':
@@ -1204,6 +1217,100 @@ class Film:
                 from .captions import phrases
                 out['phrases'] = phrases(self.words, out['max_chars'], out['lines'], out['in'], out['out'])
         return self.stamp_in(out)
+
+    def line_height(self, v, size, lid):
+        """line height as a share of the size (1.2), or as Figma's panel writes it: «43px» (px; 43 / size) or «90%»"""
+        m = re.fullmatch(r'\s*([0-9]*\.?[0-9]+)\s*(px|%)?\s*', str(v)) if not isinstance(v, bool) else None
+        if not m or float(m.group(1)) <= 0:
+            self.issue('error', f'line_height «{v}»: доля размера шрифта (1.2), пиксели строкой «43px» или проценты «90%», как в Figma', lid)
+            return 1.2
+        x = float(m.group(1))
+        return x / size if m.group(2) == 'px' and size > 0 else x / 100 if m.group(2) == '%' else x
+
+    def paragraph(self, L, out, lid):
+        """a text's paragraph box (`box: [w, h]`, `valign`) and its styled parts (`spans`)"""
+        out['box'] = None
+        bx = L.get('box')
+        if bx is not None:
+            ok = isinstance(bx, (list, tuple)) and len(bx) == 2 and isinstance(bx[0], (int, float)) and not isinstance(bx[0], bool) and bx[0] > 0 \
+                and (bx[1] in (None, 'auto') or isinstance(bx[1], (int, float)) and not isinstance(bx[1], bool) and bx[1] > 0)
+            if ok:
+                out['box'] = (float(bx[0]), None if bx[1] in (None, 'auto') else float(bx[1]))
+            else:
+                self.issue('error', f'box {bx}: нужна рамка абзаца [ширина, высота] в пикселях, как W и H текстового слоя в Figma '
+                                    f'(высота auto — по строкам). Строки переносятся по ширине, блок встаёт в рамку по valign', lid)
+        out['valign'] = L.get('valign', 'top')
+        if out['valign'] not in ('top', 'middle', 'bottom'):
+            self.issue('error', f'valign «{out["valign"]}»: top, middle или bottom — где стоят строки в рамке box (как вертикальное выравнивание в Figma)', lid)
+            out['valign'] = 'top'
+        elif 'valign' in L and out['box'] is None:
+            self.issue('warn', 'valign действует только с рамкой box: [ширина, высота] — без неё рамка текста и есть его строки', lid)
+        if out['align'] not in ('left', 'center', 'right'):
+            self.issue('error', f'align «{out["align"]}»: left, center или right', lid)
+            out['align'] = 'center'
+        out['spans'] = []
+        sp = L.get('spans')
+        if sp is None:
+            return
+        if not isinstance(sp, list):
+            self.issue('error', 'spans: список частей текста, например [{match: "слово", underline: true}]', lid)
+            return
+        text = out['text']
+        for n, S in enumerate(sp):
+            where = f'{lid}.spans[{n}]'
+            if not isinstance(S, dict) or not isinstance(S.get('match'), str) or not S.get('match'):
+                self.issue('error', f'{where}: нужна часть текста — match: "слово" (и, если оно встречается не раз, nth: 2)', lid)
+                continue
+            for k in S:
+                if k not in SPAN_KEYS:
+                    self.issue('error', f'{where}: нет поля «{k}»', lid, k, SPAN_KEYS)
+            if 'font' in S or 'size' in S:                     # the data model has the place; the layout does not mix fonts in a line yet
+                self.issue('error', f'{where}: свой шрифт и размер у части текста движок пока не умеет (font, size) — '
+                                    f'сделайте эту часть отдельным слоем text; у части есть underline и color', lid)
+            nth = S.get('nth', 1)
+            if not isinstance(nth, int) or isinstance(nth, bool) or nth < 1:
+                self.issue('error', f'{where}: nth — какое по счёту вхождение (1, 2, …), а не «{nth}»', lid)
+                nth = 1
+            if 'text_expr' not in out and text.count(S['match']) < nth:
+                self.issue('error', f'{where}: «{S["match"]}»' + (f' встречается в тексте {text.count(S["match"])} раз, а nth: {nth}' if S['match'] in text
+                                                                 else ' нет в тексте слоя (буква в букву, с регистром)'), lid)
+            one = {'match': S['match'], 'nth': nth, 'color': None, 'underline': None}
+            if S.get('color') is not None:
+                try:
+                    one['color'] = color(S['color'])
+                except ValueError as e:
+                    self.issue('error', f'{where}: {e}', lid)
+            ul = S.get('underline')
+            if ul not in (None, False):
+                ul = {} if ul is True else ul
+                if not isinstance(ul, dict):
+                    self.issue('error', f'{where}: underline — true или {{thickness, offset, skip_ink, snap, color}}', lid)
+                    ul = {}
+                for k in ul:
+                    if k not in UNDERLINE_KEYS:
+                        self.issue('error', f'{where}.underline: нет поля «{k}»', lid, k, UNDERLINE_KEYS)
+                u = {'thickness': None, 'offset': None, 'skip_ink': True, 'snap': True, 'color': None}
+                for k in ('thickness', 'offset'):
+                    if ul.get(k) is not None:
+                        if isinstance(ul[k], (int, float)) and not isinstance(ul[k], bool) and (k == 'offset' or ul[k] > 0):
+                            u[k] = float(ul[k])
+                        else:
+                            self.issue('error', f'{where}.underline.{k}: число пикселей' + (' больше нуля' if k == 'thickness' else ''), lid)
+                si = ul.get('skip_ink', True)                 # true: the font's own clearance; a number: that clearance in px
+                if isinstance(si, bool) or isinstance(si, (int, float)) and si >= 0:
+                    u['skip_ink'] = si if isinstance(si, bool) else float(si)
+                else:
+                    self.issue('error', f'{where}.underline.skip_ink: true, false или зазор в пикселях', lid)
+                if not isinstance(ul.get('snap', True), bool):
+                    self.issue('error', f'{where}.underline.snap: true или false', lid)
+                u['snap'] = bool(ul.get('snap', True))
+                if ul.get('color') is not None:
+                    try:
+                        u['color'] = color(ul['color'])
+                    except ValueError as e:
+                        self.issue('error', f'{where}.underline: {e}', lid)
+                one['underline'] = u
+            out['spans'].append(one)
 
     def glyphs(self, font, text, lid):
         """a character none of the layer's fonts has is drawn as an empty box, and nothing said so (an arrow and a
@@ -1450,9 +1557,21 @@ class Film:
         radius, points / d (plain, or keys {time: value} that morph), a text's font and run along a curve"""
         o = {}
         o['shape'] = S.get('shape', 'text' if 'text' in S else 'path' if 'd' in S else 'polyline' if 'points' in S else 'rect')
-        if o['shape'] not in ('rect', 'ellipse', 'line', 'polyline', 'polygon', 'path', 'text'):
-            self.issue('error', f'{where}: shape «{o["shape"]}»: rect, ellipse, line, polyline, polygon, path или text', lid)
+        if o['shape'] not in ('rect', 'ellipse', 'star', 'line', 'polyline', 'polygon', 'path', 'text'):
+            self.issue('error', f'{where}: shape «{o["shape"]}»: rect, ellipse, star, line, polyline, polygon, path или text', lid)
         o['size'] = self.prop(S.get('size', [100, 100]), f'{where}.size', 2)
+        if o['shape'] == 'star':                               # Figma's Star tool: points and the inner radius's share
+            n = S.get('count', 5)
+            if not isinstance(n, int) or isinstance(n, bool) or not 3 <= n <= 200:
+                self.issue('error', f'{where}: count «{n}» — число лучей звезды, целое от 3 (как Count у звезды в Figma)', lid)
+                n = 5
+            o['count'] = n
+            o['ratio'] = self.prop(S.get('ratio', 0.382), f'{where}.ratio')      # Figma's default Ratio: 38.2 %
+            r = o['ratio']
+            if not r.keys and r.expr is None and not 0 < r.value <= 1:
+                self.issue('error', f'{where}: ratio {r.value:g} — доля внутреннего радиуса звезды от 0 до 1 (Ratio в Figma: 38.2 % → 0.382)', lid)
+        elif 'count' in S or 'ratio' in S:
+            self.issue('error', f'{where}: count и ratio — у звезды (shape: star)', lid)
         o['radius'] = self.prop(S.get('radius', 0), f'{where}.radius')    # corner radius; animates (a bar → a pill)
         o['closed'] = bool(S.get('closed', o['shape'] == 'polygon'))
         o['keys'], o['key_kind'] = None, None

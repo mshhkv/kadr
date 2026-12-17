@@ -27,7 +27,7 @@ for y in sorted(glob.glob(os.path.join(HERE, '*.yaml'))):
     c, g, row, worst, refd = Renderer(f), GpuRenderer(f), [], 0, 0.0
     for n, u in enumerate((0.2, 0.5, 0.8)):
         t = u * f.duration
-        a, b = to_u8(c.frame(t)), g.frame_u8(t)
+        a, b = to_u8(c.frame(t), f.dither), g.frame_u8(t)
         d = np.abs(a.astype(int) - b.astype(int))
         worst = max(worst, float((d > 3).mean() * 100))
         ref = os.path.join(HERE, 'ref', f'{name}_{n}.png')

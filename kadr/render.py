@@ -91,11 +91,11 @@ def feature_set(features, tracking):
 
 
 @functools.lru_cache(2048)
-def text_ink_y(fontname, size, text, align, line_height, tracking=0.0, features=''):
+def text_ink_y(fontname, size, text, align, line_height, tracking=0.0, features='', box=None, valign='top'):
     """where the letters themselves are within the text's box, top to bottom, as shares of its height (0…1): the box
     is whole lines (ascender to descender, times the line height), the ink of «МАГНЕТИЗМ» is its middle 60 % — two
     lines set tight overlap as boxes and do not touch as letters. None: nothing to draw"""
-    glyphs, (w, h) = text_layout(fontname, size, text, align, line_height, tracking, features)
+    glyphs, (w, h) = text_layout(fontname, size, text, align, line_height, tracking, features, box, valign)
     top, bot = None, None
     for g, x, y, ci in glyphs:
         if text[ci].isspace():
@@ -125,10 +125,10 @@ def missing_glyphs(fontname, text):
 
 
 @functools.lru_cache(1024)
-def text_units(font, size, text, align, line_height, tracking, features, by):
+def text_units(font, size, text, align, line_height, tracking, features, by, box=None, valign='top'):
     """a text animator's units — (char indices, x0, x1, baseline y): letters, or words — and the font's descent; they
     depend only on the layout, so they are found once, not every frame"""
-    glyphs, _ = text_layout(font, size, text, align, line_height, tracking, features)
+    glyphs, _ = text_layout(font, size, text, align, line_height, tracking, features, box, valign)
     f0 = face(str(font).split('|')[0])
     desc = -f0.descender / f0.units_per_EM * size
     units = []
@@ -168,54 +168,240 @@ def glyph_pixels(bm):
     return buf.reshape(bm.rows, abs(bm.pitch))[:, :bm.width].astype(np.float32) / 255
 
 
-@functools.lru_cache(4096)
-def text_layout(fontname, size, text, align, line_height, tracking=0.0, features=''):
-    """glyphs (id, x, baseline_y, char_index) in layer px at scale 1 and the box (w, h).
-       HarfBuzz shapes each line the way Chrome does: GPOS kerning, marks, OpenType features (`features`: «tnum,lnum,
-       -liga»). Advances are design units, so the layout is exactly proportional at every scale.
-       «A.ttf|B.ttf»: a character missing from A is taken from B (line metrics are A's)"""
+def _shape_line(names, chain, size, line, feats, tracking, ci):
+    """one line shaped by HarfBuzz: its glyphs (id, pen x, dy, char index) and its width (the pen at its end)"""
     import uharfbuzz as hb
+    pen, run = 0.0, []
+    pick = [next((i for i, x in enumerate(chain) if x.get_char_index(ch)), 0) for ch in line]
+    s = 0
+    while s < len(line):                                      # runs of characters drawn by the same font of the chain
+        e = s
+        while e < len(line) and pick[e] == pick[s]:
+            e += 1
+        fi = pick[s]
+        k = size / chain[fi].units_per_EM
+        buf = hb.Buffer()
+        buf.add_codepoints([ord(c) for c in line[s:e]])
+        buf.guess_segment_properties()
+        hb.shape(hb_font(names[fi]), buf, feats)
+        infos, pos = buf.glyph_infos, buf.glyph_positions
+        for j, (gi, gp) in enumerate(zip(infos, pos)):
+            run.append((fi << FALLBACK | gi.codepoint, pen + gp.x_offset * k, -gp.y_offset * k, ci + s + gi.cluster))
+            pen += gp.x_advance * k
+            nxt = infos[j + 1].cluster if j + 1 < len(infos) else e - s
+            if nxt != gi.cluster:                             # CSS letter-spacing: after every character of the cluster
+                pen += tracking * abs(nxt - gi.cluster)
+        s = e
+    return run, pen
+
+
+@functools.lru_cache(1024)
+def text_wrapped(fontname, size, text, tracking, features, width):
+    """the text with the spaces where a line breaks to fit `width` (a paragraph box) turned into line breaks — the same
+    length, so every character keeps its index (spans, animators). Greedy, as Figma, CSS and AE's paragraph text do:
+    a line takes words while its shaped width (tracking included, the break space not) fits; a word wider than the box
+    stays whole on its own line; an explicit line break always breaks"""
+    names = str(fontname).split('|')
+    chain = [face(n) for n in names]
+    feats = feature_set(features, tracking)
+    fits = lambda s: _shape_line(names, chain, size, s, feats, tracking, 0)[1] <= width + 1e-6
+    out = list(text)
+    start = 0
+    for para in text.split('\n'):
+        a, best, j = 0, None, 0                                # a: where the current line starts within the paragraph
+        while j <= len(para):
+            if j == len(para) or para[j] == ' ':
+                if j > a and not fits(para[a:j].rstrip(' ')):
+                    if best is not None:                      # break at the last space that still fitted, look again
+                        out[start + best] = '\n'
+                        a, best = best + 1, None
+                        continue
+                    if j < len(para):                         # one word wider than the box: it stays whole
+                        out[start + j] = '\n'
+                        a, best = j + 1, None
+                elif j < len(para) and j > a:
+                    best = j
+            j += 1
+        start += len(para) + 1
+    return ''.join(out)
+
+
+@functools.lru_cache(4096)
+def text_lines(fontname, size, text, align, line_height, tracking=0.0, features='', box=None, valign='top'):
+    """the layout by lines: (runs, lines, (w, h)) — runs[i] the glyphs (id, x within the line, dy, char index) of line i,
+    lines[i] its (x0, width, baseline y), the box (w, h) in layer px at scale 1.
+       Without `box`: the box is the text itself — as wide as its widest line, from the first line's ascender to the last
+       line's descender, lines `line_height × size` apart (what every film so far was laid out by).
+       With `box: (w, h)` (paragraph text, Figma's fixed-size text): lines wrap to w (text_wrapped) and are laid in the
+       CSS / Figma line-box model — every line is `line_height × size` tall with its baseline at half the leading plus
+       the ascender — the block stands at the top, middle or bottom of h (`valign`; h None: as tall as the lines), each
+       line aligned within w"""
     names = str(fontname).split('|')
     chain = [face(n) for n in names]
     f = chain[0]
     upem = f.units_per_EM
     asc, desc = f.ascender / upem * size, -f.descender / upem * size
     feats = feature_set(features, tracking)
+    if box is not None:
+        text = text_wrapped(fontname, size, text, tracking, features, float(box[0]))
     lines = text.split('\n')
     runs, widths, ci = [], [], 0
     for line in lines:
-        pen, run = 0.0, []
-        pick = [next((i for i, x in enumerate(chain) if x.get_char_index(ch)), 0) for ch in line]
-        s = 0
-        while s < len(line):                                  # runs of characters drawn by the same font of the chain
-            e = s
-            while e < len(line) and pick[e] == pick[s]:
-                e += 1
-            fi = pick[s]
-            k = size / chain[fi].units_per_EM
-            buf = hb.Buffer()
-            buf.add_codepoints([ord(c) for c in line[s:e]])
-            buf.guess_segment_properties()
-            hb.shape(hb_font(names[fi]), buf, feats)
-            infos, pos = buf.glyph_infos, buf.glyph_positions
-            for j, (gi, gp) in enumerate(zip(infos, pos)):
-                run.append((fi << FALLBACK | gi.codepoint, pen + gp.x_offset * k, -gp.y_offset * k, ci + s + gi.cluster))
-                pen += gp.x_advance * k
-                nxt = infos[j + 1].cluster if j + 1 < len(infos) else e - s
-                if nxt != gi.cluster:                         # CSS letter-spacing: after every character of the cluster
-                    pen += tracking * abs(nxt - gi.cluster)
-            s = e
+        run, pen = _shape_line(names, chain, size, line, feats, tracking, ci)
         runs.append(run)
         widths.append(pen)
         ci += len(line) + 1                                   # the '\n'
-    w = max(widths) if widths else 0.0
     lh = line_height * size
-    h = asc + desc + lh * (len(lines) - 1)
+    if box is None:
+        w = max(widths) if widths else 0.0
+        h = asc + desc + lh * (len(lines) - 1)
+        base = [asc + i * lh for i in range(len(lines))]
+    else:
+        w = float(box[0])
+        block = lh * len(lines)
+        h = float(box[1]) if box[1] is not None else block
+        top = {'top': 0.0, 'middle': (h - block) / 2, 'bottom': h - block}[valign]
+        base = [top + i * lh + (lh - (asc + desc)) / 2 + asc for i in range(len(lines))]
+    out = tuple(({'left': 0.0, 'center': (w - lw) / 2, 'right': w - lw}[align], lw, b) for lw, b in zip(widths, base))
+    return tuple(tuple(r) for r in runs), out, (w, h)
+
+
+@functools.lru_cache(4096)
+def text_layout(fontname, size, text, align, line_height, tracking=0.0, features='', box=None, valign='top'):
+    """glyphs (id, x, baseline_y, char_index) in layer px at scale 1 and the box (w, h).
+       HarfBuzz shapes each line the way Chrome does: GPOS kerning, marks, OpenType features (`features`: «tnum,lnum,
+       -liga»). Advances are design units, so the layout is exactly proportional at every scale.
+       «A.ttf|B.ttf»: a character missing from A is taken from B (line metrics are A's). `box`, `valign`: text_lines"""
+    runs, lines, wh = text_lines(fontname, size, text, align, line_height, tracking, features, box, valign)
     glyphs = []
-    for i, (run, lw) in enumerate(zip(runs, widths)):
-        x0 = {'left': 0.0, 'center': (w - lw) / 2, 'right': w - lw}[align]
-        glyphs += [(g, x0 + px, asc + i * lh + dy, c) for g, px, dy, c in run]
-    return tuple(glyphs), (w, h)
+    for run, (x0, _, b) in zip(runs, lines):
+        glyphs += [(g, x0 + px, b + dy, c) for g, px, dy, c in run]
+    return tuple(glyphs), wh
+
+
+def span_ranges(L, text):
+    """the layer's `spans` found in this text: (first char, end char, span) — the nth occurrence of its `match`"""
+    out = []
+    for S in L.get('spans') or ():
+        i = -1
+        for _ in range(S['nth']):
+            i = text.find(S['match'], i + 1)
+            if i < 0:
+                break
+        if i >= 0:
+            out.append((i, i + len(S['match']), S))
+    return out
+
+
+def underline_metrics(fontname, size, u):
+    """an underline's (top below the baseline, thickness) in layer px. By default the font's own, as Figma and browsers
+    draw it: the thickness of its `post` table rounded to whole px (at least 1), the line centred where the table puts
+    it (FreeType reports that position minus half the thickness — added back here). Measured on a Figma export: Inter
+    40 px — rows 170–172 under a baseline at 165.05, i.e. the centre 6.8 px down and a 3 px line from 2.73 px. A font
+    without the table: a twelfth of the size down, a fifteenth thick"""
+    f = face(str(fontname).split('|')[0])
+    k = size / f.units_per_EM
+    if f.underline_thickness > 0:
+        th, centre = f.underline_thickness * k, -(f.underline_position + f.underline_thickness / 2) * k
+    else:
+        th, centre = size / 15, size / 12
+    th = u['thickness'] if u['thickness'] is not None else max(1.0, float(round(th)))
+    top = u['offset'] if u['offset'] is not None else centre - th / 2
+    return top, th
+
+
+@functools.lru_cache(8192)
+def glyph_band(fontname, g, size, y0, y1):
+    """where a glyph's outline crosses the band y0…y1 below its baseline (layer px, y down): its (left, right) from
+    the glyph origin, or None — what an underline skips (Skia's text intercepts, which Chrome and Figma use)"""
+    import skia
+    f, gi = glyph_face(fontname, g)
+    f.set_transform(ft.Matrix(65536, 0, 0, 65536), ft.Vector(0, 0))
+    f.set_char_size(int(round(size * 64)))
+    f.load_glyph(gi, FT_FLAGS)
+    o = f.glyph.outline
+    if not o.n_points:
+        return None
+    p = skia.Path()
+
+    def move(a, _):                                            # FreeType wants nothing back from these (an int at most)
+        if p.countPoints():
+            p.close()
+        p.moveTo(a.x / 64, -a.y / 64)
+
+    def line(a, _):
+        p.lineTo(a.x / 64, -a.y / 64)
+
+    def conic(c, a, _):
+        p.quadTo(c.x / 64, -c.y / 64, a.x / 64, -a.y / 64)
+
+    def cubic(c1, c2, a, _):
+        p.cubicTo(c1.x / 64, -c1.y / 64, c2.x / 64, -c2.y / 64, a.x / 64, -a.y / 64)
+    o.decompose(None, move_to=move, line_to=line, conic_to=conic, cubic_to=cubic)
+    p.close()
+    b = p.computeTightBounds()
+    if b.bottom() <= y0 or b.top() >= y1:
+        return None
+    band = skia.Path()
+    band.addRect(skia.Rect.MakeLTRB(b.left() - 1, y0, b.right() + 1, y1))
+    r = skia.Op(p, band, skia.PathOp.kIntersect_PathOp)
+    if r is None or r.isEmpty():
+        return None
+    rb = r.computeTightBounds()
+    return rb.left(), rb.right()
+
+
+def underline_pieces(L, text, align, sel=None):
+    """the underlines of the text's spans in layer px at scale 1: [(x0, x1, top, bottom, ci, colour or None, snap)] — a
+    piece per character (it moves with that character under a text animator), cut where a descender of the
+    underlined text crosses the line (skip-ink) with a clearance of 1.5 thicknesses unless `skip_ink` gives px —
+    measured on Figma's export: Inter 40 px, a 3 px line leaves 4–5 empty px on each side of a descender, the same
+    pixel for pixel at all six cuts of a line with 1.5 × 3 = 4.5 px (3 px gave 3, 4 px gave one cut short)"""
+    runs, lines, _ = text_lines(L['font'], L['size'], text, align, *layout_args(L)[1:])
+    out = []
+    for a, b, S in span_ranges(L, text):
+        u = S['underline']
+        if u is None:
+            continue
+        top, th = underline_metrics(L['font'], L['size'], u)
+        col = u['color'] or S['color']
+        gap = 1.5 * th if u['skip_ink'] is True else (u['skip_ink'] or 0.0)
+        for run, (x0, lw, base) in zip(runs, lines):
+            cuts = []
+            pieces = []
+            for j, (g, px, dy, ci) in enumerate(run):
+                if not a <= ci < b:
+                    continue
+                if gap > 0 and not text[ci].isspace():
+                    hit = glyph_band(L['font'], g, L['size'], top - dy, top + th - dy)
+                    if hit is not None:
+                        cuts.append((x0 + px + hit[0] - gap, x0 + px + hit[1] + gap))
+                own = ci                                       # a space's piece goes with the letter before it: an
+                if text[ci].isspace():                         # animator moves letters, never spaces
+                    own = next((k for k in range(ci - 1, a - 1, -1) if not text[k].isspace()),
+                               next((k for k in range(ci + 1, b) if not text[k].isspace()), ci))
+                if sel is not None and own not in sel:
+                    continue
+                nx = x0 + (run[j + 1][1] if j + 1 < len(run) else lw)
+                pieces.append([x0 + px, nx, own])
+            for c0, c1 in cuts:                                # the line minus every cut
+                cut = []
+                for p0, p1, ci in pieces:
+                    if c1 <= p0 or c0 >= p1:
+                        cut.append([p0, p1, ci])
+                        continue
+                    if c0 > p0:
+                        cut.append([p0, c0, ci])
+                    if c1 < p1:
+                        cut.append([c1, p1, ci])
+                pieces = cut
+            out += [(p0, p1, base + top, base + top + th, ci, col, u['snap']) for p0, p1, ci in pieces if p1 - p0 > 1e-6]
+    return out
+
+
+def layout_args(L):
+    """a text layer's layout arguments after the text: (align, line_height, tracking, features, box, valign)"""
+    return (L['align'], L['line_height'], L.get('tracking', 0.0), L.get('features', ''), L.get('box'), L.get('valign', 'top'))
 
 
 # ---------------- rasters ----------------
@@ -444,7 +630,7 @@ def content_size(film, L, t=0.0):
     if ty == 'solid' or 'plugin' in L:
         return L['size'].at(t)
     if ty == 'text':
-        return text_layout(L['font'], L['size'], text_of(L, t), L['align'], L['line_height'], L['tracking'], L.get('features', ''))[1]
+        return text_layout(L['font'], L['size'], text_of(L, t), *layout_args(L))[1]
     if ty == 'gradient' and L.get('box') is not None:     # a gradient in its own box
         return L['box'].at(t)
     if ty in PLANES:
@@ -682,6 +868,8 @@ def anchor(L, wh=None, t=0.0):
         px, py = L['pivot'].at(t)
         return px / max(wh[0], 1e-9), py / max(wh[1], 1e-9)
     if L['type'] == 'text':
+        if L.get('box') is not None:                          # a paragraph box is placed by its middle whatever the align
+            return 0.5, 0.5
         return {'left': 0.0, 'right': 1.0}.get(L['align'], 0.5), 0.5
     if L['type'] == 'captions':
         return 0.5, 1.0                                       # captions grow upwards from their bottom position
@@ -2307,7 +2495,7 @@ class Renderer:
     def _glyphs(self, L, text, align, cx, cy, s, rot, colors, lin=None, sel=None, per=None):
         """(X0, Y0, {rgb: coverage}) for a laid-out text, turned by `rot` degrees around the layer position;
         colors(char_index) → rgb. With a `stroke` the glyph outlines are stroked (FreeType stroker) instead of filled."""
-        glyphs, (bw, bh) = text_layout(L['font'], L['size'], text, align, L['line_height'], L.get('tracking', 0.0), L.get('features', ''))
+        glyphs, (bw, bh) = text_layout(L['font'], L['size'], text, align, *layout_args(L)[1:])
         faces = [face(n) for n in str(L['font']).split('|')]
         if lin is None:                                        # layer px offset → frame px offset: turn and even scale
             th = math.radians(rot)
@@ -2327,7 +2515,63 @@ class Renderer:
         Y1 = min(self.H + e, math.ceil(cy + max(v[1] for v in q) + pad))
         if X0 >= X1 or Y0 >= Y1:
             return None
-        return self._glyph_raster(L, glyphs, faces, lin, (mxx, mxy, myx, myy), lx, ly, cx, cy, sm, X0, Y0, X1, Y1, colors, sel, per)
+        res = self._glyph_raster(L, glyphs, faces, lin, (mxx, mxy, myx, myy), lx, ly, cx, cy, sm, X0, Y0, X1, Y1, colors, sel, per)
+        if any(S['underline'] for S in L.get('spans') or ()):
+            res = self._decorate(L, text, align, res, lin, lx, ly, cx, cy, X1, Y1, colors, sel, per)
+        return res
+
+    def _decorate(self, L, text, align, res, lin, lx, ly, cx, cy, X1, Y1, colors, sel, per):
+        """underlines added to the text's own coverage — so they follow it through every transform, opacity, effect
+        and animator, and come out the same on both renderers (the GPU's glyph planes are numpy here too). Snapped to
+        whole pixels, as Figma and browsers draw them, when the text stands upright and still; a moving or turned one
+        keeps its exact place, so it does not step against its letters"""
+        import skia
+        X0, Y0, cov = res
+        pieces = underline_pieces(L, text, align, sel)
+        if not pieces:
+            return res
+        m00, m01, m10, m11 = lin
+        upright = abs(m01) < 1e-9 and abs(m10) < 1e-9
+        snap_ok = upright and self.static(L, getattr(self, '_now', 0.0))
+        W, H = X1 - X0, Y1 - Y0
+        paths = {}
+        merged = []                                            # pieces of still characters joined: no seams between them
+        for p0, p1, y0, y1, ci, col, snap in pieces:
+            col = col or colors(ci)
+            moving = per is not None and ci in per
+            if merged and not moving and merged[-1][6] is None and merged[-1][5] == col and abs(merged[-1][1] - p0) < 1e-6 and \
+                    (merged[-1][2], merged[-1][3], merged[-1][7]) == (y0, y1, snap):
+                merged[-1][1] = p1
+            else:
+                merged.append([p0, p1, y0, y1, ci, col, per[ci] if moving else None, snap])
+        for p0, p1, y0, y1, ci, col, mv, snap in merged:
+            q = []
+            for x, y in ((p0, y0), (p1, y0), (p1, y1), (p0, y1)):
+                if mv is not None:                            # a text animator moves and scales this character
+                    dx, dy, gs, ux, uy = mv
+                    px, py = lx + ux + gs * (x - ux) + dx, ly + uy + gs * (y - uy) + dy
+                else:
+                    px, py = lx + x, ly + y
+                q.append((cx + m00 * px + m01 * py - X0, cy + m10 * px + m11 * py - Y0))
+            path = paths.setdefault(col, skia.Path())
+            if upright:
+                xa, xb = min(v[0] for v in q), max(v[0] for v in q)
+                ya, yb = min(v[1] for v in q), max(v[1] for v in q)
+                if snap_ok and snap:
+                    ya, yb = round(ya), round(ya) + max(1, round(yb - ya))
+                path.addRect(skia.Rect.MakeLTRB(xa, ya, xb, yb))
+            else:
+                path.addPoly([skia.Point(*v) for v in q], True)
+        cov = dict(cov)
+        for col, path in paths.items():
+            surf = skia.Surface(W, H)
+            c = surf.getCanvas()
+            c.clear(skia.Color4f(0, 0, 0, 0))
+            c.drawPath(path, skia.Paint(AntiAlias=True, Color=skia.ColorWHITE))
+            a = surf.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType)[..., 3].astype(np.float32) / 255
+            got = cov.get(col)
+            cov[col] = a if got is None else np.minimum(1, np.asarray(got, np.float32) + a)
+        return X0, Y0, cov
 
     def _glyph_raster(self, L, glyphs, faces, lin, base, lx, ly, cx, cy, sm, X0, Y0, X1, Y1, colors, sel, per):
         """FreeType's coverage of every glyph at its fractional place, summed per colour (capped at 1)"""
@@ -2397,13 +2641,20 @@ class Renderer:
     def draw_text(self, L, t, cx, cy, s, rot, lin=None):
         if L.get('animate'):
             return self._animated_text(L, t, cx, cy, s, rot, lin)
-        return self._text(L, text_of(L, t), L['align'], cx, cy, s, rot, lambda ci: L['color'], None, lin)
+        text = text_of(L, t)
+        painted = [(a, b, S['color']) for a, b, S in span_ranges(L, text) if S['color'] is not None]
+        if painted:                                            # spans with their own colour: the last one named wins
+            def colors(ci):
+                return next((c for a, b, c in reversed(painted) if a <= ci < b), L['color'])
+            return self._text(L, text, L['align'], cx, cy, s, rot, colors, 'spans', lin)
+        return self._text(L, text, L['align'], cx, cy, s, rot, lambda ci: L['color'], None, lin)
 
     def _animated_text(self, L, t, cx, cy, s, rot, lin):
         """a text animator: units at rest are drawn together; each moving unit gets its own raster, blur and opacity"""
         A = L['animate']
         text = text_of(L, t)
-        desc, units = text_units(L['font'], L['size'], text, L['align'], L['line_height'], L.get('tracking', 0.0), L.get('features', ''), A['by'])
+        desc, units = text_units(L['font'], L['size'], text, L['align'], L['line_height'], L.get('tracking', 0.0), L.get('features', ''), A['by'],
+                                 L.get('box'), L.get('valign', 'top'))
         rest, moving = set(), []
         for n, (cis, x0, x1, y) in enumerate(units):
             st = {k: v for k, v in self.f.ANIM_PROPS.items()} if hasattr(self.f, 'ANIM_PROPS') else {'x': 0.0, 'y': 0.0, 'scale': 1.0, 'opacity': 1.0, 'blur': 0.0}
@@ -2620,7 +2871,7 @@ def shape_path(L, t):
 
 
 def path_closed(L):
-    return L['shape'] in ('rect', 'ellipse', 'polygon', 'text') or L['closed'] or bool(L.get('paths')) or \
+    return L['shape'] in ('rect', 'ellipse', 'star', 'polygon', 'text') or L['closed'] or bool(L.get('paths')) or \
         (L['shape'] == 'path' and 'z' in (L['d'] or '').lower())
 
 
@@ -2645,9 +2896,12 @@ def arrow_head(path, at, width, forward=True):
     return head
 
 
-def to_u8(img):
+def to_u8(img, dither=True):
     """float → 8 bit with a fixed (frame-to-frame identical) triangular dither of ±1 level: smooth dark gradients
-       otherwise fall into a few wide bands («rings»), and a static pattern adds no flicker"""
+       otherwise fall into a few wide bands («rings»), and a static pattern adds no flicker. `dither=False` (a film's
+       `dither: false`): plain rounding — a flat brand colour of a design frame stays exactly that colour"""
+    if not dither:
+        return np.clip(np.round(img), 0, 255).astype(np.uint8)
     if img.shape not in _dither:
         rng = np.random.default_rng(12345)
         _dither[img.shape] = (rng.random(img.shape[:2], np.float32) + rng.random(img.shape[:2], np.float32) - 1)[..., None]

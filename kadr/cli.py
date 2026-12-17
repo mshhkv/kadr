@@ -192,7 +192,7 @@ def _block(job):
         feed.close()
     else:
         for i in range(i0, i1):
-            ff.stdin.write(to_u8(film.frame(i / f.fps + SAMPLE)).tobytes())
+            ff.stdin.write(to_u8(film.frame(i / f.fps + SAMPLE), f.dither).tobytes())
         ff.stdin.close()
     ff.wait()
     from .media import close_all
@@ -292,7 +292,7 @@ def _renderer(a, film):
 
 def _still(r, t):
     """one frame as 8-bit RGB — on the GPU when the renderer has one"""
-    return r.frame_u8(t) if hasattr(r, 'frame_u8') else to_u8(r.frame(t))
+    return r.frame_u8(t) if hasattr(r, 'frame_u8') else to_u8(r.frame(t), r.f.dither)
 
 
 def cmd_frame(a, film):

@@ -87,7 +87,7 @@ ok('и это то же, что anchor числами', span({**rect, 'anchor': 
 ok('ellipse — так же', span({**rect, 'shape': 'ellipse', 'anchor': 'center'}) == span({**rect, 'shape': 'ellipse', 'anchor': [50, 30]}))
 ok('повторитель крутит копии вокруг той же середины', span({**rect, 'anchor': 'center', 'repeat': {'count': 2, 'rotation': 90}}) == span({**rect, 'anchor': [50, 30], 'repeat': {'count': 2, 'rotation': 90}}))
 w = words([dict(id='p', type='shape', shape='polygon', points=[[0, 0], [9, 0], [9, 9]], position=[160, 160], anchor='center', fill='#ff0000')])
-ok('center у многоугольника — ошибка словами', len(w) == 1 and w[0].startswith('REFUSED') and 'rect и ellipse' in w[0], '; '.join(w))
+ok('center у многоугольника — ошибка словами', len(w) == 1 and w[0].startswith('REFUSED') and 'rect, ellipse и star' in w[0], '; '.join(w))
 w = words([{**rect, 'anchor': 'middle'}])
 ok('неизвестное слово в anchor — ошибка словами', w[0].startswith('REFUSED') and 'center' in w[0])
 

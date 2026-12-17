@@ -157,13 +157,21 @@ class GpuRenderer(Renderer):
         self.f.background = None
         return kc.to_rgba8_start(self.frame_comp(t))
 
+    def _dither_plane(self):
+        """Kadr's fixed dither pattern on the GPU (render.to_u8); a film with `dither: false` gets a plane of zeros —
+        the same kernel then only rounds, as the CPU does"""
+        if self._dither is None:
+            if getattr(self.f, 'dither', True):
+                rng = np.random.default_rng(12345)
+                d = rng.random((self.H, self.W), np.float32) + rng.random((self.H, self.W), np.float32) - 1
+            else:
+                d = np.zeros((self.H, self.W), np.float32)
+            self._dither = kc.upload_plane(np.ascontiguousarray(d))
+        return self._dither
+
     def frame_u8(self, t):
         """the frame as 8-bit RGB with Kadr's fixed dither (render.to_u8)"""
-        if self._dither is None:
-            rng = np.random.default_rng(12345)
-            d = rng.random((self.H, self.W), np.float32) + rng.random((self.H, self.W), np.float32) - 1
-            self._dither = kc.upload_plane(np.ascontiguousarray(d))
-        return kc.to_u8(self.frame_gpu(t), self._dither)[..., :3]
+        return kc.to_u8(self.frame_gpu(t), self._dither_plane())[..., :3]
 
     def frame_rgba8(self, t):
         """the same as 8-bit RGBA (alpha 255) — straight to an encoder reading rgba, no repacking"""
@@ -172,11 +180,7 @@ class GpuRenderer(Renderer):
     def frame_start(self, t):
         """the frame sent to the GPU, not waited for: `.get()` on the result gives its 8-bit RGBA. A renderer keeps the
         next frame's CPU work going while the GPU draws this one"""
-        if self._dither is None:
-            rng = np.random.default_rng(12345)
-            d = rng.random((self.H, self.W), np.float32) + rng.random((self.H, self.W), np.float32) - 1
-            self._dither = kc.upload_plane(np.ascontiguousarray(d))
-        return kc.to_u8_start(self.frame_gpu(t), self._dither)
+        return kc.to_u8_start(self.frame_gpu(t), self._dither_plane())
 
     def frame(self, t):
         """float colour like Renderer.frame (for tools that want it)"""

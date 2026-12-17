@@ -1,0 +1,14 @@
+# Beyond AE: a static design frame rebuilt by Figma's numbers — a paragraph box (wrap, vertical middle, 36 px lines),
+# an underlined and a coloured span with skip-ink, Figma's 4- and 5-point stars, exact colours (dither off)
+film: {size: [720, 400], fps: 25, duration: 1, background: "#f5f1ee", dither: false}
+layers:
+  - {id: frame, type: shape, shape: rect, size: [360, 220], position: [40, 60], stroke: {color: "#4f001433", width: 1}}
+  - {id: body, type: text, text: "Typography gently quietly jumps over the lazy grey dog, keeping every pixel in place",
+     font: Inter, size: 30, line_height: 36px, tracking: -0.4, align: center, valign: middle, color: "#4f0014",
+     box: [360, 220], anchor: [0, 0], position: [40, 60],
+     spans: [{match: "gently quietly jumps", underline: true}, {match: "lazy grey", color: "#c0392b"}]}
+  - {id: tag, type: text, text: "left top", font: Inter, size: 24, color: "#4f0014", align: left, box: [200, 80], valign: bottom,
+     anchor: [0, 0], position: [460, 60], spans: [{match: "top", underline: {thickness: 2, skip_ink: false}}]}
+  - {id: s4, type: shape, shape: star, count: 4, ratio: 0.15, size: [60, 60], position: [470, 200], fill: "#4f0014"}
+  - {id: s5, type: shape, shape: star, size: [70, 70], position: [560, 190], fill: "#c0392b", rotation: {0: 0, 1: 36}}
+  - {id: s8, type: shape, shape: star, count: 8, ratio: 0.6, size: [50, 50], anchor: center, position: [660, 320], fill: "#4f0014"}

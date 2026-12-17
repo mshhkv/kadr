@@ -52,6 +52,8 @@ def _item_path(S, t):
             p.addRRect(skia.RRect.MakeRectXY(skia.Rect.MakeWH(w, h), r, r))
         else:
             p.addRect(skia.Rect.MakeWH(w, h))
+    elif kind == 'star':
+        p = star_path(S['size'].at(t), S['count'], S['ratio'].at(t))
     elif kind == 'text':
         p = text_path(S, t)
     elif S.get('keys'):                                        # a morph: d or points given at several times
@@ -65,6 +67,22 @@ def _item_path(S, t):
         x, y = at.at(t)
         p.offset(float(x), float(y))
     return p
+
+
+def star_path(size, n, ratio):
+    """Figma's Star: n points on the ellipse of the box, the first straight up, the inner corners halfway between at
+    `ratio` of the radius — then stretched to fill the box the way Figma's star and polygon fill theirs (a 4-point star
+    reaches all four sides; a 5-point one is pulled down to the bottom edge)"""
+    import skia
+    w, h = map(float, size)
+    pts = []
+    for i in range(2 * n):
+        a = math.pi * i / n
+        r = 1.0 if i % 2 == 0 else max(0.0, min(1.0, float(ratio)))
+        pts.append((r * math.sin(a), -r * math.cos(a)))
+    x0, x1 = min(q[0] for q in pts), max(q[0] for q in pts)
+    y0, y1 = min(q[1] for q in pts), max(q[1] for q in pts)
+    return _points_path([((x - x0) / max(x1 - x0, 1e-9) * w, (y - y0) / max(y1 - y0, 1e-9) * h) for x, y in pts], True)
 
 
 def _points_path(pts, closed):
@@ -377,6 +395,7 @@ def stamp(L, t):
         ks = L['keys']
         seg = (round(t, 6),) if ks[0][0] < t < ks[-1][0] else (t >= ks[-1][0],)
     return (L['shape'], val(L.get('size')), val(L.get('radius')), val(L.get('points')), L.get('d'), L.get('closed'), L.get('fill_rule'), seg,
+            L.get('count'), val(L.get('ratio')),
             val(L.get('paths')) if L.get('paths') else None, val(L.get('offset')), val(L.get('repeat')), L.get('text'), L.get('font'),
             val(L.get('font_size')), L.get('along'), val(L.get('along_offset')))
 
@@ -393,4 +412,4 @@ def animated(L):
         if isinstance(v, (list, tuple)):
             return any(anim(x) for x in v)
         return False
-    return bool(L.get('keys') and len(L['keys']) > 1) or any(anim(L.get(k)) for k in ('paths', 'offset', 'repeat', 'font_size', 'along_offset', 'radius'))
+    return bool(L.get('keys') and len(L['keys']) > 1) or any(anim(L.get(k)) for k in ('paths', 'offset', 'repeat', 'font_size', 'along_offset', 'radius', 'ratio'))
