@@ -20,15 +20,15 @@
 | 3 | 2.5D: слои в глубине, камера, параллакс | ✅ | `camera`, `z`, `zoom` | — |
 | 4 | 3D-поворот листа, перспектива, Corner Pin | ✅ | `rotation_x/y`, `perspective`, `corner_pin`, `backface` | — |
 | 5 | Размытие движения (Motion Blur, RSMB) | ✅ | `film.motion_blur`, подкадры по слоям | — |
-| 6 | Инерция и дрожание (overshoot, bounce, spring, wiggle) | ✅ | `spring`, `wob`, `wiggle`, `iv` в формулах | — |
-| 7 | Связи между слоями (pick-whip, выражения, ползунки) | ✅ | в формуле `layer('id').свойство` (и `.x`, `.y`, `.world`, `.at(t − 0.2)`), `var('имя')` из `film.vars` · `07_links` | — |
-| 8 | Глубина резкости, свет и тени 3D-сцены | ✅ | слой `scene3d`: объектив с диафрагмой и фокусом, прожектор с мягкой тенью, точечный, солнце, небо, светящаяся панель, свечение ярких мест, фильмовая кривая · `43_scene3d`, `test_scene3d.py`. У плоских слоёв в глубине камеры размытия по глубине нет | — |
+| 6 | Инерция и дрожание (overshoot, bounce, spring, wiggle) | ✅ | `spring`, `wob`, `wiggle`, `iv`, пружинный поводок `follow("id", lag, bounce)` и скорость `.vx/.vy/.speed` в формулах · `test_color_physics.py` | — |
+| 7 | Связи между слоями (pick-whip, выражения, ползунки) | ✅ | в формуле `layer('id').свойство` (`.x`, `.y`, `.world`, `.vx`, `.vy`, `.speed`, `.left/.right/.top/.bottom`, `.word_pos/.word_box`, `.path_pos/.path_angle`, `.at(t − 0.2)`), `var('имя')` из `film.vars` · `07_links`, `test_ae_arsenal.py`, `test_nle_sensors.py` | — |
+| 8 | Глубина резкости, свет и тени 3D-сцены и 2.5D-камеры | ✅ | слой `scene3d` + `camera` (`focus`, `aperture`, `target`) для 2.5D-слоёв в глубине `z` + оптическое боке `depth_blur` / `lens_blur` · `43_scene3d`, `test_upgrades.py`, `test_ae_arsenal.py` | — |
 
 ## Текст
 
 | № | Приём | Статус | Что есть / чего не хватает | Механизм |
 |---|---|---|---|---|
-| 9 | Аниматоры по буквам, словам, строкам (Range Selector) | ✅ | `animate` у текста | — |
+| 9 | Аниматоры по буквам, словам, строкам (Range Selector) | ✅ | `animate` у текста (`by: letters \| words \| lines`, `clip_lines: true`, `x, y, scale, rotation, skew, tracking, opacity, blur`), `max_width`, `spans` · `test_nle_sensors.py` | — |
 | 10 | Печатная машинка, счётчики (Typewriter, Numbers) | ✅ | посимвольное появление, текст-формула | — |
 | 11 | Слова по озвучке, подписи (kinetic typography) | ✅ | время словами озвучки, `captions` | — |
 | 12 | Текст по кривой (Path Text) | ✅ | фигура-текст `along: "кривая"` + `along_offset` (бег по кривой; замкнутая кривая — кольцо) · `12_text_on_path` | — |
@@ -38,7 +38,7 @@
 
 | № | Приём | Статус | Что есть / чего не хватает | Механизм |
 |---|---|---|---|---|
-| 14 | Trim Paths, пунктир, стрелки | ✅ | `trim`, `dash`, `dash_offset`, `arrow` | — |
+| 14 | Trim Paths, сужение штриха, скругление и рукописный контур | ✅ | `trim` (и у `type: svg`), `stroke.taper`, `stroke.align`, `round_corners`, `wiggle_paths`, `dash`, `dash_offset`, `arrow` · `test_ae_arsenal.py`, `test_nle_sensors.py` | — |
 | 15 | Морфинг фигуры в фигуру | ✅ | `d` и `points` ключами `{время: фигура}`: одинаково построенные — вершина в вершину, разные — по точкам контура · `15_morph` | — |
 | 16 | Повторитель, радиальные клоны (Repeater) | ✅ | `repeat: {count, offset, rotation, scale, anchor, opacity}`, всё анимируется, дробное число копий · `16_repeater` | — |
 | 17 | Булевы операции, Offset Paths (Merge Paths) | ✅ | `paths: [...]` с `op: union|subtract|intersect|xor` у каждой части, `offset` (px, анимируется) · `17_merge_offset` | — |
@@ -65,7 +65,7 @@
 
 | № | Приём | Статус | Что есть / чего не хватает | Механизм |
 |---|---|---|---|---|
-| 26 | Цветокоррекция (Levels, Curves, Tint, баланс) | ✅ | `levels`, `tint`, `grade`, `filter`, эффект `curves` · `26_curves` | — |
+| 26 | Цветокоррекция (Levels, Curves, Tint, HSL Qualifier, HDR Tonemap) | ✅ | `levels`, `tint`, `grade`, `filter`, `curves`, `gradient_map`, `vignette`, `color_match`, `selective_color` (Change/Leave Color), авто-тонмаппинг iPhone HDR `tonemap: auto` · `26_curves`, `test_color_physics.py` | — |
 | 27 | LUT (.cube) | ✅ | эффект `lut` (файл .cube, 3D) · `27_lut` | — |
 | 28 | Glow с порогом яркости (Deep Glow, Optical Glow) | ✅ | `glow` (простое) и `bloom` — порог яркости, три радиуса, экран · `28_bloom` | — |
 | 29 | Блики и засветки (Optical Flares, Light Leaks) | ✅ | слои `flare` и `light_leak` (рисует шейдер, кладутся `blend: screen`) · `29_flare_leak` | — |
@@ -76,12 +76,12 @@
 
 | № | Приём | Статус | Что есть / чего не хватает | Механизм |
 |---|---|---|---|---|
-| 32 | Displacement Map, Turbulent Displace, рваный край | ✅ | эффект `displace`: по карте-слою (`map`) или встроенному шуму · `32_displace` | — |
+| 32 | Displacement Map, Turbulent Displace, Roughen Edges, Bend, Page Turn | ✅ | эффекты `displace`, `roughen_edges`, `bend`, `page_turn`, `optics_compensation`, `frosted_glass` · `32_displace`, `test_ae_arsenal.py`, `test_nle_sensors.py` | — |
 | 33 | Волны, рябь, марево, линза (Wave Warp, Bulge, fisheye) | ✅ | эффекты `wave`, `ripple`, `bulge` · `33_warp` | — |
 | 34 | Glitch, Bad TV, VHS | ✅ | эффект `glitch` · `34_glitch` | — |
 | 35 | Полутон, мозаика, пикселизация | ✅ | эффекты `halftone`, `mosaic` · `35_halftone_mosaic` | — |
 | 36 | Motion Tile, зеркальные края | ✅ | эффект `motion_tile` | — |
-| 37 | Направленное, радиальное и зум-размытие | ✅ | `blur: [x, y]`, эффект `radial_blur` (zoom, spin) · `37_radial_blur` | — |
+| 37 | Направленное, радиальное, зум-размытие и резкость | ✅ | `blur: [x, y]`, `directional_blur` (под любым углом `angle`), `radial_blur` (zoom, spin), `unsharp_mask` (с порогом `threshold`) · `37_radial_blur`, `test_color_physics.py` | — |
 | 38 | Краска на предмете, фактуры бумаги | ✅ | эффект `print`, `noise` + `blend` | — |
 
 ## Частицы и симуляции

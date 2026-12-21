@@ -15,18 +15,27 @@ written in ~/.kadr/ml_python, or this one — and read later as an ordinary pict
 import json, os, subprocess, sys
 
 MODEL = 'depth-anything/Depth-Anything-V2-Small-hf'
-NEEDS = 'import torch, transformers, PIL, numpy'
+ONNX_MODEL = os.path.expanduser('~/.kadr/models/depth_anything_v2_vits.onnx')
+NEEDS_TORCH = 'import torch, transformers, PIL, numpy'
+NEEDS_ONNX = 'import onnxruntime, PIL, numpy'
 
 
 def ml_python():
-    """the interpreter that can run the model, or None"""
+    """the interpreter that can run the model (ONNX Runtime GPU/DirectML or torch+transformers), or None"""
     cands = [os.environ.get('KADR_ML_PYTHON')]
     cfg = os.path.expanduser('~/.kadr/ml_python')
     if os.path.exists(cfg):
         cands.append(open(cfg, encoding='utf-8').read().strip())
     cands.append(sys.executable)
     for py in cands:
-        if py and os.path.exists(py) and subprocess.run([py, '-c', NEEDS], capture_output=True).returncode == 0:
+        if not (py and os.path.exists(py)):
+            continue
+        if os.path.exists(ONNX_MODEL) and subprocess.run([py, '-c', NEEDS_ONNX], capture_output=True).returncode == 0:
+            return py
+        if subprocess.run([py, '-c', NEEDS_TORCH], capture_output=True).returncode == 0:
+            return py
+    for py in cands:
+        if py and os.path.exists(py) and subprocess.run([py, '-c', NEEDS_ONNX], capture_output=True).returncode == 0:
             return py
     return None
 
@@ -43,8 +52,14 @@ def download(model=MODEL):
     py = ml_python()
     if py is None:
         raise RuntimeError(_no_python())
-    code = ("from huggingface_hub import snapshot_download; "
-            f"print(snapshot_download({model!r}, revision={REVISIONS.get(model)!r}, allow_patterns=['config.json', 'model.safetensors', 'preprocessor_config.json']))")
+    if subprocess.run([py, '-c', NEEDS_TORCH], capture_output=True).returncode != 0:
+        os.makedirs(os.path.dirname(ONNX_MODEL), exist_ok=True)
+        code = ("import shutil; from huggingface_hub import hf_hub_download; "
+                "p = hf_hub_download('onnx-community/Depth-Anything-V2-Small', 'onnx/model.onnx', revision='4472b7362082ad9968fee890ca0f1e5aca36b93d'); "
+                f"shutil.copyfile(p, {ONNX_MODEL!r}); print({ONNX_MODEL!r})")
+    else:
+        code = ("from huggingface_hub import snapshot_download; "
+                f"print(snapshot_download({model!r}, revision={REVISIONS.get(model)!r}, allow_patterns=['config.json', 'model.safetensors', 'preprocessor_config.json']))")
     r = subprocess.run([py, '-c', code], capture_output=True, text=True)
     if r.returncode:
         raise RuntimeError(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'модель не скачалась')
@@ -52,8 +67,7 @@ def download(model=MODEL):
 
 
 def _no_python():
-    return ('нет Python с torch и transformers: укажите его в переменной KADR_ML_PYTHON или в файле ~/.kadr/ml_python '
-            '(например, окружение, где стоят torch и transformers)')
+    return ('нет Python с onnxruntime (или torch + transformers): укажите его в переменной KADR_ML_PYTHON или в файле ~/.kadr/ml_python')
 
 
 def region(text):

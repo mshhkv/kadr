@@ -82,12 +82,230 @@ def parse(F, L, lid, out):
             out['tint'] = color(L['color'])
         except (ValueError, TypeError) as e:
             F.issue('error', str(e), lid)
+    out['trim'] = F.prop(L['trim'], f'{lid}.trim', 2) if 'trim' in L else None
+    out['stroke_width'] = F.prop(L['stroke_width'], f'{lid}.stroke_width') if 'stroke_width' in L else None
 
 
-def render(L, sc):
+def _svg_num(s, dflt=0.0):
+    if s is None:
+        return dflt
+    m = re.match(r'^\s*([+-]?\d*\.?\d+(?:[eE][+-]?\d+)?)', str(s))
+    return float(m.group(1)) if m else dflt
+
+
+def _svg_color(s):
+    if not s:
+        return None
+    v = str(s).strip()
+    if v.lower() in ('none', 'transparent'):
+        return None
+    if v.lower() == 'currentcolor':
+        return (255, 255, 255)
+    m = re.match(r'rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)', v, re.I)
+    if m:
+        return (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+    NAMED = {'black': (0, 0, 0), 'white': (255, 255, 255), 'red': (255, 0, 0), 'green': (0, 128, 0),
+             'blue': (0, 0, 255), 'gray': (128, 128, 128), 'grey': (128, 128, 128), 'yellow': (255, 255, 0),
+             'cyan': (0, 255, 255), 'magenta': (255, 0, 255), 'orange': (255, 165, 0)}
+    if v.lower() in NAMED:
+        return NAMED[v.lower()]
+    from .doc import color
+    try:
+        return tuple(int(round(c)) for c in color(v))
+    except Exception:
+        return (255, 255, 255)
+
+
+def _svg_matrix(tf_str):
+    import skia
+    M = skia.Matrix()
+    if not tf_str:
+        return M
+    for fn, args_s in re.findall(r'([A-Za-z]+)\s*\(([^)]*)\)', tf_str):
+        nums = [float(x) for x in re.findall(r'[+-]?\d*\.?\d+(?:[eE][+-]?\d+)?', args_s)]
+        if not nums:
+            continue
+        t = skia.Matrix()
+        fn_l = fn.lower()
+        if fn_l == 'translate':
+            t.setTranslate(nums[0], nums[1] if len(nums) > 1 else 0.0)
+        elif fn_l == 'scale':
+            t.setScale(nums[0], nums[1] if len(nums) > 1 else nums[0])
+        elif fn_l == 'rotate':
+            if len(nums) >= 3:
+                t.setRotate(nums[0], nums[1], nums[2])
+            else:
+                t.setRotate(nums[0])
+        elif fn_l == 'skewx':
+            t.setSkew(math.tan(math.radians(nums[0])), 0.0)
+        elif fn_l == 'skewy':
+            t.setSkew(0.0, math.tan(math.radians(nums[0])))
+        elif fn_l == 'matrix' and len(nums) >= 6:
+            t = skia.Matrix.MakeAll(nums[0], nums[2], nums[4], nums[1], nums[3], nums[5], 0.0, 0.0, 1.0)
+        M.preConcat(t)
+    return M
+
+
+@functools.lru_cache(32)
+def _svg_shapes(path, mtime):
+    """Extract vector paths + paint styles from an .svg file for native Trim Paths animation"""
+    import xml.etree.ElementTree as ET
+    import skia
+    from .render import svg_path
+    root = ET.parse(path).getroot()
+    vb = root.attrib.get('viewBox')
+    if vb:
+        nums = [float(x) for x in re.findall(r'[+-]?\d*\.?\d+(?:[eE][+-]?\d+)?', vb)]
+        vx, vy, vw, vh = nums if len(nums) == 4 else (0.0, 0.0, 100.0, 100.0)
+    else:
+        _, dw, dh = _dom(path, mtime)
+        vx, vy, vw, vh = 0.0, 0.0, dw, dh
+    items = []
+
+    def walk(el, mat, inh):
+        tag = el.tag.split('}')[-1].lower()
+        if tag in ('defs', 'clippath', 'mask', 'style', 'metadata', 'title', 'desc', 'lineargradient', 'radialgradient', 'symbol'):
+            return
+        cur = dict(inh)
+        if 'style' in el.attrib:
+            for part in el.attrib['style'].split(';'):
+                if ':' in part:
+                    k_, v_ = part.split(':', 1)
+                    cur[k_.strip().lower()] = v_.strip()
+        for k_ in ('fill', 'stroke', 'stroke-width', 'stroke-linecap', 'stroke-linejoin', 'opacity', 'stroke-opacity', 'fill-opacity', 'fill-rule'):
+            if k_ in el.attrib:
+                cur[k_] = el.attrib[k_].strip()
+        m_here = skia.Matrix()
+        m_here.preConcat(mat)
+        if 'transform' in el.attrib:
+            m_here.preConcat(_svg_matrix(el.attrib['transform']))
+        if tag in ('svg', 'g', 'a'):
+            for ch in el:
+                walk(ch, m_here, cur)
+            return
+        p = skia.Path()
+        if tag == 'path' and el.attrib.get('d'):
+            p = svg_path(el.attrib['d'])
+        elif tag == 'line':
+            p.moveTo(_svg_num(el.attrib.get('x1')), _svg_num(el.attrib.get('y1')))
+            p.lineTo(_svg_num(el.attrib.get('x2')), _svg_num(el.attrib.get('y2')))
+        elif tag in ('polyline', 'polygon') and el.attrib.get('points'):
+            ns = [float(x) for x in re.findall(r'[+-]?\d*\.?\d+(?:[eE][+-]?\d+)?', el.attrib['points'])]
+            pts = list(zip(ns[0::2], ns[1::2]))
+            if pts:
+                p.moveTo(*pts[0])
+                for q in pts[1:]:
+                    p.lineTo(*q)
+                if tag == 'polygon':
+                    p.close()
+        elif tag == 'rect':
+            rx_, ry_ = _svg_num(el.attrib.get('rx')), _svg_num(el.attrib.get('ry'))
+            rx_ = rx_ if rx_ > 0 else ry_
+            ry_ = ry_ if ry_ > 0 else rx_
+            rc = skia.Rect.MakeXYWH(_svg_num(el.attrib.get('x')), _svg_num(el.attrib.get('y')),
+                                    _svg_num(el.attrib.get('width')), _svg_num(el.attrib.get('height')))
+            if rx_ > 0 or ry_ > 0:
+                p.addRRect(skia.RRect.MakeRectXY(rc, rx_, ry_))
+            else:
+                p.addRect(rc)
+        elif tag == 'circle':
+            r_ = _svg_num(el.attrib.get('r'))
+            cx_, cy_ = _svg_num(el.attrib.get('cx')), _svg_num(el.attrib.get('cy'))
+            if r_ > 0:
+                p.addOval(skia.Rect.MakeXYWH(cx_ - r_, cy_ - r_, 2 * r_, 2 * r_))
+        elif tag == 'ellipse':
+            rx_, ry_ = _svg_num(el.attrib.get('rx')), _svg_num(el.attrib.get('ry'))
+            cx_, cy_ = _svg_num(el.attrib.get('cx')), _svg_num(el.attrib.get('cy'))
+            if rx_ > 0 and ry_ > 0:
+                p.addOval(skia.Rect.MakeXYWH(cx_ - rx_, cy_ - ry_, 2 * rx_, 2 * ry_))
+        if p.isEmpty():
+            return
+        if cur.get('fill-rule') == 'evenodd':
+            p.setFillType(skia.PathFillType.kEvenOdd)
+        tp = skia.Path()
+        p.transform(m_here, tp)
+        op_all = max(0.0, min(1.0, _svg_num(cur.get('opacity'), 1.0)))
+        fill_c = _svg_color(cur.get('fill', '#000000'))
+        stroke_c = _svg_color(cur.get('stroke', 'none'))
+        sw_val = max(0.0, _svg_num(cur.get('stroke-width'), 1.5))
+        f_op = op_all * max(0.0, min(1.0, _svg_num(cur.get('fill-opacity'), 1.0)))
+        s_op = op_all * max(0.0, min(1.0, _svg_num(cur.get('stroke-opacity'), 1.0)))
+        cap = cur.get('stroke-linecap', 'round').lower()
+        join = cur.get('stroke-linejoin', 'round').lower()
+        items.append((tp, fill_c, f_op, stroke_c, sw_val, s_op, cap, join))
+
+    walk(root, skia.Matrix(), {})
+    return (vx, vy, max(vw, 1e-3), max(vh, 1e-3)), tuple(items)
+
+
+def picture_trimmed(path, w, h, sc, trim_pair, color=None, stroke_w=None):
+    """Draw an .svg file with After Effects Trim Paths [t0, t1] across its vector contours"""
+    import skia
+    t0, t1 = max(0.0, float(trim_pair[0])), min(1.0, float(trim_pair[1]))
+    W, H = max(1, int(math.ceil(w * sc))), max(1, int(math.ceil(h * sc)))
+    if t1 <= t0 + 1e-5:
+        return np.zeros((H, W, 4), np.uint8)
+    (vx, vy, sw, sh), items = _svg_shapes(path, os.path.getmtime(path))
+    if not items:
+        return picture(path, w, h, sc, color)
+    surf = skia.Surface.MakeRaster(skia.ImageInfo.Make(W, H, skia.kRGBA_8888_ColorType, skia.kPremul_AlphaType))
+    c = surf.getCanvas()
+    c.clear(skia.Color4f(0, 0, 0, 0))
+    k = min(w / sw, h / sh)
+    c.scale(sc, sc)
+    c.translate((w - sw * k) / 2, (h - sh * k) / 2)
+    c.scale(k, k)
+    c.translate(-vx, -vy)
+    pe = skia.TrimPathEffect.Make(t0, t1) if (t0 > 1e-5 or t1 < 1.0 - 1e-5) else None
+    span = t1 - t0
+    CAPS = {'round': skia.Paint.kRound_Cap, 'butt': skia.Paint.kButt_Cap, 'square': skia.Paint.kSquare_Cap}
+    JOINS = {'round': skia.Paint.kRound_Join, 'miter': skia.Paint.kMiter_Join, 'bevel': skia.Paint.kBevel_Join}
+    dflt_sw = max(1.2, min(sw, sh) * 0.03)
+    for tp, fill_c, f_op, stroke_c, sw_val, s_op, cap, join in items:
+        if fill_c is not None and stroke_c is None:
+            # Filled-only SVG silhouette: trace its contour while drawing on, and fade fill in smoothly at completion
+            col_u = color if color is not None else fill_c
+            if span > 0.70 and f_op > 0:
+                fa = min(1.0, (span - 0.70) / 0.30) * f_op
+                c.drawPath(tp, skia.Paint(AntiAlias=True, Style=skia.Paint.kFill_Style,
+                                          Color=skia.Color(int(col_u[0]), int(col_u[1]), int(col_u[2]), int(round(255 * fa)))))
+            pt = skia.Paint(AntiAlias=True, Style=skia.Paint.kStroke_Style,
+                            StrokeWidth=float(stroke_w if stroke_w is not None else dflt_sw),
+                            StrokeCap=skia.Paint.kRound_Cap, StrokeJoin=skia.Paint.kRound_Join,
+                            Color=skia.Color(int(col_u[0]), int(col_u[1]), int(col_u[2]), int(round(255 * f_op))))
+            if pe is not None:
+                pt.setPathEffect(pe)
+            c.drawPath(tp, pt)
+        else:
+            if fill_c is not None and f_op > 0 and span > 0.75:
+                col_f = color if color is not None else fill_c
+                fa = min(1.0, (span - 0.75) / 0.25) * f_op
+                c.drawPath(tp, skia.Paint(AntiAlias=True, Style=skia.Paint.kFill_Style,
+                                          Color=skia.Color(int(col_f[0]), int(col_f[1]), int(col_f[2]), int(round(255 * fa)))))
+            if stroke_c is not None and s_op > 0:
+                col_s = color if color is not None else stroke_c
+                pt = skia.Paint(AntiAlias=True, Style=skia.Paint.kStroke_Style,
+                                StrokeWidth=float(stroke_w if stroke_w is not None else sw_val),
+                                StrokeCap=CAPS.get(cap, skia.Paint.kRound_Cap),
+                                StrokeJoin=JOINS.get(join, skia.Paint.kRound_Join),
+                                Color=skia.Color(int(col_s[0]), int(col_s[1]), int(col_s[2]), int(round(255 * s_op))))
+                if pe is not None:
+                    pt.setPathEffect(pe)
+                c.drawPath(tp, pt)
+    return surf.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType)
+
+
+def render(L, sc, t=0.0):
     w, h = L['psize']
     sc = min(sc, math.sqrt(40e6 / max(1.0, w * h)))
-    a = picture(L['src'], w, h, sc, L['tint'])
+    tr = L['trim'].at(t) if L.get('trim') is not None else (0.0, 1.0)
+    sw_over = L['stroke_width'].at(t) if L.get('stroke_width') is not None else None
+    if tr == (0.0, 1.0) and sw_over is None:
+        a = picture(L['src'], w, h, sc, L['tint'])
+    else:
+        if tr[1] <= tr[0] + 1e-5:
+            return None
+        a = picture_trimmed(L['src'], w, h, sc, tr, L['tint'], sw_over)
     if not a[..., 3].any():
         return None
     return 0.0, 0.0, a.shape[1] / sc, a.shape[0] / sc, Image.fromarray(np.ascontiguousarray(a), 'RGBa')

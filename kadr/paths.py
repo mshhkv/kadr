@@ -94,10 +94,158 @@ def final(L, t):
 
 
 def shaped(L, t):
-    """the outline one copy has: merged and offset, not repeated"""
+    """the outline one copy has: merged, rounded, wiggled and offset, not repeated"""
     p = base(L, t)
+    rc = L['round_corners'].at(t) if L.get('round_corners') is not None else 0.0
+    if rc > 1e-4:
+        p = rounded_corners(p, rc)
+    wp = L.get('wiggle_paths')
+    if wp is not None:
+        wsz = wp['size'].at(t)
+        if abs(wsz) > 1e-4:
+            p = wiggled_path(p, wsz, max(2.0, wp['detail'].at(t)), t * wp['speed'], wp['seed'])
     off = L['offset'].at(t) if L.get('offset') is not None else 0.0
     return grown(p, off) if abs(off) > 1e-6 else p
+
+
+def rounded_corners(p, r):
+    """After Effects' Round Corners on any polygon, polyline or merged outline"""
+    import skia
+    pe = skia.CornerPathEffect.Make(float(r))
+    if pe is None:
+        return p
+    out = skia.Path()
+    skia.Paint(Style=skia.Paint.kStroke_Style, StrokeWidth=0, PathEffect=pe).getFillPath(p, out)
+    if out.isEmpty():
+        return p
+    out.setFillType(p.getFillType())
+    return out
+
+
+def _wiggle_scalar(x, phase, seed):
+    s = seed * 12.9898
+    return (0.52 * math.sin(x * 2.17 + phase * 6.283185 + s)
+            + 0.31 * math.sin(x * 4.63 - phase * 9.424778 + 2.1 * s + 1.7)
+            + 0.17 * math.sin(x * 8.11 + phase * 15.70796 + 3.3 * s + 4.2))
+
+
+def wiggled_path(p, size, detail, phase=0.0, seed=1):
+    """After Effects' Wiggle Paths: smooth hand-drawn / boiling contour displacement along normal & tangent"""
+    import skia
+    out = skia.Path()
+    out.setFillType(p.getFillType())
+    m = skia.PathMeasure(p, False)
+    ci = 0
+    while True:
+        ln = m.getLength()
+        if ln > 1e-4:
+            closed = m.isClosed()
+            n = max(4 if closed else 3, min(512, int(round(ln / max(2.0, detail))) + 1))
+            ds = np.linspace(0.0, ln, n, endpoint=not closed)
+            pts = np.zeros((len(ds), 2), float)
+            for k, d in enumerate(ds):
+                pos, tan = m.getPosTan(float(min(d, ln)))
+                tx, ty = float(tan.x()), float(tan.y())
+                nx, ny = -ty, tx
+                u = k * 0.85 + ci * 19.3
+                dn = size * _wiggle_scalar(u, phase, seed)
+                dt = size * 0.22 * _wiggle_scalar(u + 37.5, phase, seed + 11)
+                pts[k, 0] = float(pos.x()) + nx * dn + tx * dt
+                pts[k, 1] = float(pos.y()) + ny * dn + ty * dt
+            cnt = len(pts)
+            out.moveTo(float(pts[0, 0]), float(pts[0, 1]))
+            seg_n = cnt if closed else cnt - 1
+            for i in range(seg_n):
+                p0 = pts[(i - 1) % cnt] if closed else pts[max(0, i - 1)]
+                p1 = pts[i]
+                p2 = pts[(i + 1) % cnt] if closed else pts[min(cnt - 1, i + 1)]
+                p3 = pts[(i + 2) % cnt] if closed else pts[min(cnt - 1, i + 2)]
+                c1 = p1 + (p2 - p0) / 6.0
+                c2 = p2 - (p3 - p1) / 6.0
+                out.cubicTo(float(c1[0]), float(c1[1]), float(c2[0]), float(c2[1]), float(p2[0]), float(p2[1]))
+            if closed:
+                out.close()
+        ci += 1
+        if not m.nextContour():
+            break
+    return out if not out.isEmpty() else p
+
+
+def tapered_stroke(p, width, trim, start_f, end_f, min_w=0.0, cap='round'):
+    """After Effects' Stroke Taper: variable-width ribbon along the trimmed outline [trim[0]..trim[1]]"""
+    import skia
+    out = skia.Path()
+    t0, t1 = max(0.0, float(trim[0])), min(1.0, float(trim[1]))
+    if width <= 1e-4 or t1 <= t0 + 1e-5:
+        return out
+    contours_info = []
+    m = skia.PathMeasure(p, False)
+    tot = 0.0
+    while True:
+        ln = m.getLength()
+        if ln > 1e-4:
+            contours_info.append(ln)
+            tot += ln
+        else:
+            contours_info.append(0.0)
+        if not m.nextContour():
+            break
+    if tot <= 1e-4:
+        return out
+    g0, g1 = t0 * tot, t1 * tot
+    vis_len = max(g1 - g0, 1e-5)
+    sf, ef, mw = max(0.0, float(start_f)), max(0.0, float(end_f)), max(0.0, min(1.0, float(min_w)))
+
+    m = skia.PathMeasure(p, False)
+    cur = 0.0
+    idx = 0
+    while True:
+        ln = contours_info[idx] if idx < len(contours_info) else 0.0
+        if ln > 1e-4:
+            s0, s1 = max(0.0, g0 - cur), min(ln, g1 - cur)
+            if s1 > s0 + 1e-4:
+                n = max(12, min(256, int(math.ceil((s1 - s0) / 2.0)) + 1))
+                ds = np.linspace(s0, s1, n)
+                left_pts, right_pts = [], []
+                start_cap, end_cap = None, None
+                for j, d in enumerate(ds):
+                    pos, tan = m.getPosTan(float(min(d, ln)))
+                    tx, ty = float(tan.x()), float(tan.y())
+                    nx, ny = -ty, tx
+                    u = ((cur + d) - g0) / vis_len
+                    ws = 0.5 - 0.5 * math.cos(math.pi * min(1.0, max(0.0, u / sf))) if sf > 1e-4 else 1.0
+                    we = 0.5 - 0.5 * math.cos(math.pi * min(1.0, max(0.0, (1.0 - u) / ef))) if ef > 1e-4 else 1.0
+                    hw = 0.5 * width * (mw + (1.0 - mw) * min(ws, we))
+                    px, py = float(pos.x()), float(pos.y())
+                    left_pts.append((px + nx * hw, py + ny * hw))
+                    right_pts.append((px - nx * hw, py - ny * hw))
+                    if j == 0:
+                        start_cap = (px, py, tx, ty, nx, ny, hw)
+                    if j == n - 1:
+                        end_cap = (px, py, tx, ty, nx, ny, hw)
+                out.moveTo(*left_pts[0])
+                for q in left_pts[1:]:
+                    out.lineTo(*q)
+                if cap == 'round' and end_cap and end_cap[6] > 0.35:
+                    px, py, tx, ty, nx, ny, hw = end_cap
+                    for k_ in range(1, 6):
+                        ang = math.pi * k_ / 6.0
+                        ca, sa = math.cos(ang), math.sin(ang)
+                        out.lineTo(px + (nx * ca + tx * sa) * hw, py + (ny * ca + ty * sa) * hw)
+                for q in reversed(right_pts):
+                    out.lineTo(*q)
+                if cap == 'round' and start_cap and start_cap[6] > 0.35:
+                    px, py, tx, ty, nx, ny, hw = start_cap
+                    for k_ in range(1, 6):
+                        ang = math.pi * k_ / 6.0
+                        ca, sa = math.cos(ang), math.sin(ang)
+                        out.lineTo(px + (-nx * ca - tx * sa) * hw, py + (-ny * ca - ty * sa) * hw)
+                out.close()
+            cur += ln
+        idx += 1
+        if not m.nextContour():
+            break
+    return out
 
 
 # ---------------- Merge Paths, Offset Paths ----------------
@@ -376,13 +524,15 @@ def stamp(L, t):
     if L.get('keys'):
         ks = L['keys']
         seg = (round(t, 6),) if ks[0][0] < t < ks[-1][0] else (t >= ks[-1][0],)
+    wp = L.get('wiggle_paths')
+    wp_t = round(t, 6) if wp and wp.get('speed') and abs(wp['size'].at(t)) > 1e-4 else None
     return (L['shape'], val(L.get('size')), val(L.get('radius')), val(L.get('points')), L.get('d'), L.get('closed'), L.get('fill_rule'), seg,
-            val(L.get('paths')) if L.get('paths') else None, val(L.get('offset')), val(L.get('repeat')), L.get('text'), L.get('font'),
+            val(L.get('paths')) if L.get('paths') else None, val(L.get('round_corners')), val(wp), wp_t, val(L.get('offset')), val(L.get('repeat')), L.get('text'), L.get('font'),
             val(L.get('font_size')), L.get('along'), val(L.get('along_offset')))
 
 
 def animated(L):
-    """True when the outline itself changes with time (a morph, an animated offset, repeater, text size, run along)"""
+    """True when the outline itself changes with time (a morph, an animated offset, repeater, text size, run along, boiling wiggle_paths)"""
     from .doc import Prop
 
     def anim(v):
@@ -393,4 +543,6 @@ def animated(L):
         if isinstance(v, (list, tuple)):
             return any(anim(x) for x in v)
         return False
-    return bool(L.get('keys') and len(L['keys']) > 1) or any(anim(L.get(k)) for k in ('paths', 'offset', 'repeat', 'font_size', 'along_offset', 'radius'))
+    wp = L.get('wiggle_paths')
+    boil = bool(wp and wp.get('speed'))
+    return boil or bool(L.get('keys') and len(L['keys']) > 1) or any(anim(L.get(k)) for k in ('paths', 'round_corners', 'wiggle_paths', 'offset', 'repeat', 'font_size', 'along_offset', 'radius'))

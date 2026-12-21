@@ -63,6 +63,43 @@ def weights(lo, hi):
     return np.clip(np.minimum(b, LE[1:]) - np.maximum(a, LE[:-1]), 0, None) / (LE[1:] - LE[:-1])
 
 
+class _FileLock:
+    """cross-process lock file so concurrent render workers on Windows never race on os.replace over an open mmap"""
+    def __init__(self, path):
+        self.path, self.fd = path + '.lock', None
+
+    def __enter__(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        import time
+        deadline = time.time() + 120.0
+        while True:
+            try:
+                self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                os.write(self.fd, str(os.getpid()).encode())
+                return self
+            except FileExistsError:
+                try:
+                    if time.time() - os.path.getmtime(self.path) > 120.0:
+                        os.remove(self.path)
+                        continue
+                except OSError:
+                    pass
+                if time.time() >= deadline:
+                    return self
+                time.sleep(0.02)
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            try:
+                os.close(self.fd)
+            except OSError:
+                pass
+            try:
+                os.remove(self.path)
+            except OSError:
+                pass
+
+
 class Track:
     """one sound file, analysed: pcm (int16, 24 kHz mono), cum (running sum of each 5 ms row's mean square),
     mx (each row's largest sample), db (rows × 96 bands: power, dB)"""
@@ -71,8 +108,11 @@ class Track:
         self.path = path
         base = os.path.join(CACHE, hashlib.sha1(f'{path}|{st.st_mtime_ns}|{st.st_size}|{VERSION}'.encode()).hexdigest()[:20])
         if not os.path.exists(base + '.json'):
-            self._analyse(path, base)
-        meta = json.load(open(base + '.json', encoding='utf-8'))
+            with _FileLock(base):
+                if not os.path.exists(base + '.json'):
+                    self._analyse(path, base)
+        with open(base + '.json', encoding='utf-8') as f:
+            meta = json.load(f)
         self.pcm = np.load(base + '.pcm.npy', mmap_mode='r')
         self.db = np.load(base + '.db.npy', mmap_mode='r')
         self.mx = np.load(base + '.mx.npy')
@@ -116,10 +156,23 @@ class Track:
             tmp = f'{base}.{name}.{os.getpid()}.tmp'
             with open(tmp, 'wb') as f:
                 np.save(f, arr)
-            os.replace(tmp, f'{base}.{name}.npy')
+            try:
+                os.replace(tmp, f'{base}.{name}.npy')
+            except PermissionError:                            # Windows: another process already wrote & mmap-opened it
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
         tmp = f'{base}.json.{os.getpid()}.tmp'
-        json.dump(meta, open(tmp, 'w', encoding='utf-8'))
-        os.replace(tmp, base + '.json')                        # last: a cache without it is not read
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(meta, f)
+        try:
+            os.replace(tmp, base + '.json')                    # last: a cache without it is not read
+        except PermissionError:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
 
     def ms(self, a, b):
         """the mean square of the sound between source seconds a and b (arrays), silence outside the file"""
@@ -266,6 +319,22 @@ def beats_of(F, name=None):
         bt = bt[(bt >= q['start'] - 1e-6) & (bt <= end)]
         out += list(q['at'] + (bt - q['start']) / q['speed'])
     return tempo, np.array(sorted(out))
+
+
+def peak_offset(path, start=0.0, end=None):
+    """seconds after `start` where the loudest transient hit inside [start, end] of `path` lands (for `peak_at` SFX sync)"""
+    T = track(os.path.abspath(path))
+    i0 = max(0, min(len(T.pcm), int(round(start * SR))))
+    i1 = len(T.pcm) if end is None else max(i0, min(len(T.pcm), int(round(end * SR))))
+    seg = np.asarray(T.pcm[i0:i1], np.float32)
+    if not len(seg):
+        return 0.0
+    # 8 ms energy window finds the true perceptual hit rather than an isolated 1-sample click, then refines to exact peak inside it
+    w = min(len(seg), max(1, int(0.008 * SR)))
+    cs = np.concatenate([[0.0], np.cumsum(seg * seg, dtype=np.float64)])
+    j0 = int(np.argmax(cs[w:] - cs[:-w]))
+    fine = j0 + int(np.argmax(np.abs(seg[j0:j0 + w])))
+    return fine / SR
 
 
 def beat_pos(F, t, name=None):

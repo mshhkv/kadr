@@ -1,9 +1,9 @@
 """kadr check — the agent's eyes, as text. Every finding names the time, the voice-over word there and the layer."""
-import math
+import math, os
 import numpy as np
 from .doc import Issue
 from .media import probe
-from .render import bbox, place, content_size, shape_path, text_ink_y, text_of, phrase_at
+from .render import bbox, place, content_size, shape_path, text_ink_y, text_of, text_size_of, phrase_at
 
 SAFE = 0.05            # title-safe margin, share of the frame
 READ_SPEED = 20.0      # px per frame above which moving text is hard to read
@@ -57,10 +57,137 @@ def report(issues):
     return '\n'.join([str(x) for x in rows] + [tail])
 
 
-def run(film, strict=False):
+def _safe_margins(film, safe_spec):
+    """→ (left, top, right, bottom, right_panel_or_None) in frame px"""
+    W, H = film.W, film.H
+    if safe_spec in ('reels', 'shorts', 'tiktok'):
+        ml = W * (54.0 / 1080.0)
+        mr = W * (54.0 / 1080.0)
+        mt = H * (220.0 / 1920.0)
+        mb = H * ((480.0 if safe_spec == 'tiktok' else 450.0) / 1920.0)
+        rp = (W * (960.0 / 1080.0), H * (1150.0 / 1920.0)) if H > W else None
+        return ml, mt, mr, mb, rp
+    if isinstance(safe_spec, dict):
+        rp = tuple(map(float, safe_spec['right_panel'])) if 'right_panel' in safe_spec else None
+        return (float(safe_spec.get('left', W * SAFE)), float(safe_spec.get('top', H * SAFE)),
+                float(safe_spec.get('right', W * SAFE)), float(safe_spec.get('bottom', H * SAFE)), rp)
+    return W * SAFE, H * SAFE, W * SAFE, H * SAFE, None
+
+
+def _rel_luma(rgb255):
+    c = np.clip(np.asarray(rgb255, np.float32) / 255.0, 0.0, 1.0)
+    lin = np.where(c <= 0.04045, c / 12.92, ((c + 0.055) / 1.055) ** 2.4)
+    return lin[..., 0] * 0.2126 + lin[..., 1] * 0.7152 + lin[..., 2] * 0.0722
+
+
+def _detect_faces_cached(src, is_video=True):
+    """→ dict(w, h, fps, step, faces=[[fx, fy, fw, fh], ...]) in source px (cached in ~/.kadr/cache or read from .frame.json)"""
+    import hashlib, json, subprocess
+    from .track import sidecar
+    if is_video:
+        sc = sidecar(src, 'frame')
+        if os.path.exists(sc):
+            try:
+                d = json.load(open(sc, encoding='utf-8'))
+                rows = d.get('rows') or []
+                return dict(w=d['clip']['w'], h=d['clip']['h'], fps=d['clip']['fps'], step=d['step'],
+                            faces=[[r[7], r[8], r[9], r[10]] for r in rows])
+            except Exception:
+                pass
+    st = os.stat(src)
+    key = hashlib.sha1(f'{os.path.abspath(src)}|{st.st_mtime_ns}|{st.st_size}'.encode()).hexdigest()[:16]
+    cdir = os.path.expanduser('~/.kadr/cache')
+    os.makedirs(cdir, exist_ok=True)
+    cpath = os.path.join(cdir, f'faces_{key}.json')
+    if os.path.exists(cpath):
+        try:
+            return json.load(open(cpath, encoding='utf-8'))
+        except Exception:
+            pass
+    from .matte import tool
+    try:
+        exe = tool()
+    except Exception:
+        return None
+    if is_video:
+        p = probe(src)
+        sw, sh, fps = p['w'], p['h'], max(1.0, p.get('fps', 25.0))
+        step = max(1, int(round(fps / 5.0)))
+    else:
+        from .render import image_size
+        sw, sh = image_size(src, None)
+        fps, step = 1.0, 1
+    k = min(1.0, 480.0 / max(sw, sh, 1))
+    w = max(16, int(round(sw * k / 2)) * 2)
+    h = max(16, int(round(sh * k / 2)) * 2)
+    vf = f"select='not(mod(n\\,{step}))',scale={w}:{h}:flags=area" if is_video else f'scale={w}:{h}:flags=area'
+    cmd = ['ffmpeg', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-i', src, '-an', '-vf', vf]
+    if is_video:
+        cmd += ['-fps_mode', 'passthrough']
+    else:
+        cmd += ['-frames:v', '1']
+    cmd += ['-f', 'rawvideo', '-pix_fmt', 'bgra', '-']
+    dec = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    r = subprocess.run(exe + [str(w), str(h), 'faces'], stdin=dec.stdout, capture_output=True)
+    dec.stdout.close()
+    dec.wait()
+    if r.returncode != 0:
+        return None
+    kx, ky = sw / w, sh / h
+    faces = []
+    for ln in r.stdout.decode('utf-8', 'replace').splitlines():
+        vals = [float(v) for v in ln.split()]
+        if len(vals) == 4:
+            faces.append([round(vals[0] * kx, 1), round(vals[1] * ky, 1), round(vals[2] * kx, 1), round(vals[3] * ky, 1)]
+                         if vals[0] >= 0 and vals[2] > 0 else [-1.0, -1.0, -1.0, -1.0])
+    res = dict(w=sw, h=sh, fps=fps, step=step, faces=faces)
+    try:
+        json.dump(res, open(cpath, 'w', encoding='utf-8'))
+    except OSError:
+        pass
+    return res
+
+
+def _screen_face_box(film, V, vbox, t, fdata):
+    """Map source face [fx, fy, fw, fh] at film time `t` onto screen px (inner 80% core facial features), or None"""
+    if vbox is None or not fdata or not fdata.get('faces'):
+        return None
+    faces = fdata['faces']
+    if V['type'] == 'video':
+        from .render import video_time
+        vt = max(0.0, video_time(V, t))
+        idx = min(len(faces) - 1, max(0, int(round(vt * fdata['fps'] / max(1, fdata['step'])))))
+    else:
+        idx = 0
+    fx, fy, fw, fh = faces[idx]
+    if fx < 0 or fw <= 0 or fh <= 0:
+        return None
+    cx0, cy0, cw, ch = V['crop'] if V.get('crop') else (0.0, 0.0, float(fdata['w']), float(fdata['h']))
+    if cw <= 0 or ch <= 0:
+        return None
+    ux0, uy0 = (fx - cx0) / cw, (fy - cy0) / ch
+    ux1, uy1 = (fx + fw - cx0) / cw, (fy + fh - cy0) / ch
+    if V.get('flip'):
+        ux0, ux1 = 1.0 - ux1, 1.0 - ux0
+    if ux1 <= 0.0 or uy1 <= 0.0 or ux0 >= 1.0 or uy0 >= 1.0:
+        return None
+    bx0, by0, bx1, by1 = vbox
+    bw, bh = bx1 - bx0, by1 - by0
+    sx0, sy0 = bx0 + ux0 * bw, by0 + uy0 * bh
+    sx1, sy1 = bx0 + ux1 * bw, by0 + uy1 * bh
+    # Core facial zone (eyes, nose, mouth — inner 80%) so hair fringe doesn't false-trigger
+    mx, my = (sx1 - sx0) * 0.10, (sy1 - sy0) * 0.10
+    return (sx0 + mx, sy0 + my, sx1 - mx, sy1 - my)
+
+
+def run(film, strict=False, safe=None, contrast=False, avoid_faces=False, pacing=False):
     """strict=False: layers a channel style drew are its design — their motion curves and edge positions were matched to
     the channel's films once (kadr check --strict on the style's examples), so only what the document decides is judged"""
     fps, N = film.fps, film.frames
+    safe_spec = safe if safe is not None else getattr(film, 'safe', None)
+    do_contrast = bool(contrast) or safe_spec in ('reels', 'shorts', 'tiktok')
+    do_faces = bool(avoid_faces) or bool(getattr(film, 'avoid_faces', False))
+    do_pacing = bool(pacing) or bool(getattr(film, 'pacing', False)) or safe_spec in ('reels', 'shorts', 'tiktok')
     styled = set() if strict else getattr(film, 'by_style', set())
     issues = list(film.issues)
     seen = set()
@@ -124,20 +251,16 @@ def run(film, strict=False):
 
     if any(L['z'] is not None for L in film.layers if L['type'] != 'camera') and film.camera is None:
         issues.append(Issue('warn', 'у слоёв есть z, но нет камеры — z игнорируется'))
-    if film.camera is not None:                                # depth and parents are two different ways to place a layer: together they do not work
-        for L in film.layers:
-            if L['type'] == 'camera' or L.get('parent_layer') is None or L.get('mask_of'):
-                continue
-            if L['z'] is not None:
-                issues.append(Issue('warn', f'у слоя и parent («{L["parent_layer"]["id"]}»), и z под камерой: родитель не действует — слой с глубиной ставится по собственному position. '
-                                            f'Уберите parent (а движение родителя прибавьте формулой: =layer("{L["parent_layer"]["id"]}").position) или уберите z', L['id']))
-            else:
-                q = L['parent_layer']
-                while q is not None and q['z'] is None:
-                    q = q.get('parent_layer')
-                if q is not None:
-                    issues.append(Issue('warn', f'родитель «{q["id"]}» стоит в глубине (z под камерой), а у слоя z нет: камера двигает родителя, а слой за ним в глубину не идёт. '
-                                                f'Дайте слою тот же z и уберите parent', L['id']))
+
+    # Service map layers (*.depth.png / *.matte.*) accidentally left visible on screen instead of visible: false
+    stencils = {m['src'] for L in film.layers for m in (L.get('mattes') or ([L['matte']] if L.get('matte') else []))}
+    map_ids = {fx['map'] for L in film.layers for fx in (L.get('effects') or []) if fx.get('map') and fx['map'] != 'backdrop'}
+    for L in film.layers:
+        if L['id'] in stencils or not L.get('visible', True) or L['type'] not in ('image', 'video'):
+            continue
+        low_src = os.path.basename(str(L.get('src', ''))).lower()
+        if '.depth.' in low_src or '.matte.' in low_src or (L['id'] in map_ids and low_src.startswith(('depth', 'disp', 'map_'))):
+            issues.append(Issue('warn', f'слой-карта «{L["id"]}» ({os.path.basename(L["src"])}) оставлен видимым и нарисуется поверх кадра — добавьте visible: false', L['id']))
 
     for L in film.layers:
         span = L['out'] - L['in'] if L['type'] != 'camera' else 0
@@ -149,7 +272,17 @@ def run(film, strict=False):
             for a_, b_ in ranges(late):
                 at(a_, b_, L['id'], f'time уводит за пределы исходника (длина {p["duration"]:.2f} с) — там стоит крайний кадр')
             if L.get('volume') is not None or L.get('loudness') is not None:
-                issues.append(Issue('warn', 'у клипа с time (Time Remap) звука нет: звук не может идти по кривой времени', L['id']))
+                from .audio import remap_audio_segments
+                if not remap_audio_segments(L, p['duration']):
+                    issues.append(Issue('warn', 'у клипа с нелинейным time (Time Remap) звука нет: звук играет только на линейных участках скорости 0.25×…4×', L['id']))
+        elif L['type'] == 'video' and L.get('segments'):
+            p = probe(L['src'])
+            for si, (s0, s1) in enumerate(L['segments']):
+                if s1 > p['duration'] + 1e-3:
+                    at(int(L['in'] * fps), int(L['out'] * fps) - 1, L['id'],
+                       f'segments[{si}] = [{s0:.2f}, {s1:.2f}] выходит за длину исходника ({p["duration"]:.2f} с)', 'error')
+            if (L.get('volume') is not None or L.get('loudness') is not None) and not p['audio']:
+                issues.append(Issue('warn', 'volume/loudness задан, но в исходнике нет звука', L['id']))
         elif L['type'] == 'video':
             p = probe(L['src'])
             need = L['from'] + span * L['speed']
@@ -189,7 +322,7 @@ def run(film, strict=False):
         try:
             if L['type'] == 'text':
                 txt = text_of(L, t)
-                y = text_ink_y(L['font'], L['size'], txt, L['align'], L['line_height'], L['tracking'], L.get('features', '')) if txt.strip() else None
+                y = text_ink_y(L['font'], text_size_of(L, txt), txt, L['align'], L['line_height'], L['tracking'], L.get('features', '')) if txt.strip() else None
             else:
                 ph = phrase_at(L, t)
                 y = text_ink_y(L['font'], L['size'], ph['text'], 'center', L['line_height']) if ph else None
@@ -201,10 +334,12 @@ def run(film, strict=False):
 
     TRANSIT = 6.0        # px per frame: a text moving faster is on its way, not standing to be read
     SETTLE = 0.4         # s: shorter than this is a pop's overshoot or the way in / out
-    mx, my = film.W * SAFE, film.H * SAFE
+    ml, mt, mr, mb, right_panel = _safe_margins(film, safe_spec)
+    avoid_boxes = list(getattr(film, 'avoid', ()) or ())
+    settled_mid = {}
     boxes, jerk_runs = {}, []
     for L in film.layers:
-        if L['type'] in ('camera', 'group'):            # a group draws nothing itself
+        if L['type'] in ('camera', 'group', 'adjustment'):     # draws nothing of its own bounds
             continue
         i0, i1 = max(0, int(math.floor(L['in'] * fps))), min(N, int(math.ceil(L['out'] * fps)) + 1)
         bs = [None] * N                                        # only the frames the layer is on: long films stay fast
@@ -227,17 +362,27 @@ def run(film, strict=False):
             if bs[i] is not None and bs[i - 1] is not None:
                 moved[i] = max(abs(u - v) for u, v in zip(bs[i], bs[i - 1]))
         if L['type'] in ('text', 'captions') and L['id'] not in styled:
-            unsafe = {}
+            unsafe, rp_hits, av_hits, calm_frames = {}, [], [], []
+            margins = {'слева': ml, 'сверху': mt, 'справа': mr, 'снизу': mb}
             for i in range(i0, i1):
                 if not on[i] or moved[i] > TRANSIT or (i + 1 < N and moved[i + 1] > TRANSIT):
                     continue
+                calm_frames.append(i)
                 x0, y0, x1, y1 = bs[i]
-                for side, d in (('слева', mx - x0), ('сверху', my - y0), ('справа', x1 - (film.W - mx)), ('снизу', y1 - (film.H - my))):
+                for side, d in (('слева', ml - x0), ('сверху', mt - y0), ('справа', x1 - (film.W - mr)), ('снизу', y1 - (film.H - mb))):
                     if d > 0.5:
                         unsafe.setdefault(side, []).append((i, d))
+                if right_panel is not None and x1 > right_panel[0] + 0.5 and y1 > right_panel[1] + 0.5 and y1 <= film.H - mb + 0.5:
+                    rp_hits.append((i, x1 - right_panel[0]))
+                for ax0, ay0, ax1, ay1 in avoid_boxes:
+                    if x0 < ax1 and ax0 < x1 and y0 < ay1 and ay0 < y1:
+                        av_hits.append(i)
+                        break
+            if len(calm_frames) >= max(1, int(SETTLE * fps)):
+                settled_mid[L['id']] = calm_frames[len(calm_frames) // 2]
             found = {}                                         # (first, last, cut by the edge?) → [(side, by how much)]
             for side, hits in unsafe.items():
-                depth, margin = dict(hits), (mx if side in ('слева', 'справа') else my)
+                depth, margin = dict(hits), margins[side]
                 for a, b in ranges([i for i, _ in hits]):
                     if (b - a + 1) / fps < SETTLE:
                         continue
@@ -248,9 +393,17 @@ def run(film, strict=False):
                 where_ = ' и '.join(sd for sd, _ in sides)
                 by = max(v for _, v in sides)
                 if cut:
-                    at(a, b, L['id'], f'текст обрезан краем кадра {where_}: до {by:.0f} px букв за краем — уменьшите size, перенесите строку или подвиньте', kind='обрезан текст')
+                    at(a, b, L['id'], f'текст обрезан краем кадра {where_}: до {by:.0f} px букв за краем — уменьшите size, задайте max_width или подвиньте', kind='обрезан текст')
                 else:
                     at(a, b, L['id'], f'текст выходит из безопасной зоны {where_} на {by:.0f} px', kind='безопасная зона')
+            if rp_hits:
+                rpd = dict(rp_hits)
+                for a, b in ranges([i for i, _ in rp_hits]):
+                    if (b - a + 1) / fps >= SETTLE:
+                        at(a, b, L['id'], f'текст заходит под правую колонку кнопок интерфейса на {max(rpd[i] for i in range(a, b + 1)):.0f} px — сдвиньте левее {right_panel[0]:.0f} px', kind='безопасная зона')
+            for a, b in ranges(av_hits):
+                if (b - a + 1) / fps >= 0.2:
+                    at(a, b, L['id'], 'текст перекрывает защищённую зону film.avoid (вшитые субтитры / лицо)', kind='защищённая зона')
         if L['type'] == 'image' and L['fit'] == 'cover':
             gaps = {}
             for i, b in enumerate(bs):
@@ -356,6 +509,228 @@ def run(film, strict=False):
                 if (y - x + 1) / fps < 0.2:                    # letters crossing for a frame or two as one text leaves and the next arrives
                     continue
                 at(x, y, f'{a} × {b}', 'текстовые слои перекрываются', kind='наложение надписей')
+    # ---- nested comp local-time trap: comp starts at in > 0 (time: 0), but inner layers/keys were written in film seconds
+    from .doc import Prop
+    for L in film.layers:
+        if L['type'] == 'comp' and L['in'] > 0.5 and not L['time'].animated and abs(L['time'].value) < 1e-6:
+            c_span = (L['out'] - L['in']) * max(abs(L.get('speed', 1.0)), 1e-6)
+            cf = L['film']
+            for C in cf.layers:
+                if C['type'] == 'camera':
+                    continue
+                if C['in'] >= max(L['in'] - 1e-3, c_span + 1e-3):
+                    issues.append(Issue('warn', f'внутри comp «{L["id"]}» (in: {L["in"]:.2f} с) время начинается с 0, а у слоя «{C["id"]}» in = {C["in"]:.2f} с — '
+                                                f'он не успеет появиться за {c_span:.2f} с показа вставки (сдвиньте времена к 0 или задайте вставке time: "=t")', L['id']))
+                    continue
+                kts = list(cf.key_times(C))
+                for pk in ('opacity', 'blur', 'rotation', 'rotation_x', 'rotation_y'):
+                    if isinstance(C.get(pk), Prop):
+                        kts += C[pk].times()
+                if kts and min(kts) >= max(L['in'] - 1e-3, c_span + 0.05):
+                    issues.append(Issue('warn', f'внутри comp «{L["id"]}» (in: {L["in"]:.2f} с) время начинается с 0, а все ключи слоя «{C["id"]}» стоят с {min(kts):.2f} с — '
+                                                f'анимация не сработает во время показа вставки (сдвиньте ключи к 0 или задайте time: "=t")', L['id']))
+
+    # ---- parasitic flash-frame gap (1..6 frames) between consecutive full-frame inserts over a base layer
+    full_inserts = []
+    has_base = any(L['in'] <= 0.05 and L['out'] >= film.duration - 0.05 and L.get('visible', True) and L['type'] in ('video', 'image', 'solid', 'gradient')
+                   for L in film.layers)
+    if has_base:
+        for L in film.layers:
+            if L['type'] not in ('solid', 'comp', 'image', 'video', 'scene3d') or not L.get('visible', True) or L['z'] is not None:
+                continue
+            if L.get('matte') or L.get('mask') or (L['in'] <= 0.05 and L['out'] >= film.duration - 0.05):
+                continue
+            mid_i = min(N - 1, max(0, int(((L['in'] + min(L['out'], film.duration)) * 0.5) * fps)))
+            b = boxes.get(L['id'], [None] * N)[mid_i]
+            if b is not None and b[0] <= film.W * 0.04 and b[1] <= film.H * 0.04 and b[2] >= film.W * 0.96 and b[3] >= film.H * 0.96 and shown(L, mid_i / fps) >= 0.95:
+                full_inserts.append(L)
+        full_inserts.sort(key=lambda x: x['in'])
+        for La, Lb in zip(full_inserts, full_inserts[1:]):
+            gap_s = Lb['in'] - La['out']
+            gap_f = int(round(gap_s * fps))
+            if 1 <= gap_f <= 6:
+                at(int(round(La['out'] * fps)), int(round(Lb['in'] * fps)), f'{La["id"]} × {Lb["id"]}',
+                   f'щель {gap_f} кадр. ({gap_s:.2f} с) между полноэкранными сценами — нижний план мелькнёт на стыке (сомкните out/in или соедините переездом)',
+                   kind='мелькание на стыке')
+
+    # ---- real pixel contrast check of settled text against the rendered background behind it
+    if do_contrast and settled_mid:
+        from .render import Renderer
+        for L in film.layers:
+            if L['type'] != 'text' or L['id'] not in settled_mid or L['id'] in styled:
+                continue
+            # strong opaque drop-shadow or outline already separates letters from background
+            has_strong_rescue = bool(L.get('stroke')) or any(sh['opacity'].at(settled_mid[L['id']] / fps) >= 0.65 and sh['blur'].at(settled_mid[L['id']] / fps) >= 4.0
+                                                             for sh in (L.get('shadow') or []))
+            if has_strong_rescue:
+                continue
+            fi = settled_mid[L['id']]
+            bx = boxes[L['id']][fi]
+            if bx is None or shown(L, fi / fps) < 0.7:
+                continue
+            sc_k = 0.25 if min(film.W, film.H) >= 480 else 0.5
+            old_vis = L.get('visible', True)
+            L['visible'] = False
+            try:
+                bg = Renderer(film, k=sc_k).frame(fi / fps)
+            finally:
+                L['visible'] = old_vis
+            x0, y0 = max(0, int(bx[0] * sc_k)), max(0, int(bx[1] * sc_k))
+            x1, y1 = min(bg.shape[1], int(math.ceil(bx[2] * sc_k))), min(bg.shape[0], int(math.ceil(bx[3] * sc_k)))
+            if x1 <= x0 or y1 <= y0:
+                continue
+            bg_lum = float(np.median(_rel_luma(bg[y0:y1, x0:x1])))
+            cols = [L['color']] + [sp['color'] for sp in (L.get('spans') or [])]
+            worst_cr = min((max(tl, bg_lum) + 0.05) / (min(tl, bg_lum) + 0.05) for tl in (float(_rel_luma(c)) for c in cols))
+            if worst_cr < 2.6:
+                at(fi, fi, L['id'], f'низкий контраст текста с фоном ({worst_cr:.1f}:1, нужно ≥ 3.0:1) — притемните/размойте фон под текстом (adjustment) или смените цвет',
+                   kind='низкий контраст')
+
+    # ---- dynamic speaker face overlap protection (--avoid-faces / film.avoid_faces: true)
+    if do_faces:
+        face_sources = []
+        for idx_l, V in enumerate(film.layers):
+            if V['id'] in stencils or not V.get('visible', True) or V['type'] not in ('video', 'image'):
+                continue
+            low_s = os.path.basename(str(V.get('src', ''))).lower()
+            if '.depth.' in low_s or '.matte.' in low_s or not os.path.exists(V.get('src', '')):
+                continue
+            fd = _detect_faces_cached(V['src'], is_video=(V['type'] == 'video'))
+            if fd and any(r[0] >= 0 for r in fd.get('faces', ())):
+                face_sources.append((idx_l, V, fd))
+        for idx_v, V, fd in face_sources:
+            vi0, vi1 = max(0, int(math.floor(V['in'] * fps))), min(N, int(math.ceil(V['out'] * fps)) + 1)
+            fboxes = {}
+            for i in range(vi0, vi1):
+                if shown(V, i / fps) < 0.4:
+                    continue
+                fb = _screen_face_box(film, V, boxes.get(V['id'], [None] * N)[i], i / fps, fd)
+                if fb is None:
+                    continue
+                # If a full-frame cutaway layer above V covers >= 90% of the screen opaquely, V's face is hidden anyway
+                covered = False
+                for U in film.layers[idx_v + 1:]:
+                    if U['id'] in stencils or not U.get('visible', True) or U['type'] in ('camera', 'group', 'adjustment', 'captions', 'dust', 'noise'):
+                        continue
+                    if U.get('matte') or U.get('mattes') or U.get('mask') or str(U.get('blend', 'normal')) != 'normal':
+                        continue
+                    ub = boxes.get(U['id'], [None] * N)[i]
+                    if ub is not None and ub[0] <= film.W * 0.05 and ub[1] <= film.H * 0.05 and ub[2] >= film.W * 0.95 and ub[3] >= film.H * 0.95 and shown(U, i / fps) >= 0.92:
+                        covered = True
+                        break
+                if not covered:
+                    fboxes[i] = fb
+            if not fboxes:
+                continue
+            for O in film.layers[idx_v + 1:]:
+                if O['id'] in stencils or O['id'] in styled or not O.get('visible', True):
+                    continue
+                if O['type'] in ('camera', 'group', 'adjustment', 'captions', 'dust', 'noise') or str(O.get('blend', '')).startswith(('stencil', 'silhouette')):
+                    continue
+                if O.get('mask_of') == V['id']:
+                    continue
+                hits_f = []
+                obs = boxes.get(O['id'], [None] * N)
+                for i, fb in fboxes.items():
+                    ob = obs[i]
+                    if ob is None or shown(O, i / fps) < 0.3:
+                        continue
+                    # Skip full-screen overlays / transitions (>= 80% of frame area)
+                    if (ob[2] - ob[0]) * (ob[3] - ob[1]) >= 0.80 * film.W * film.H:
+                        continue
+                    if ob[0] < fb[2] and fb[0] < ob[2] and ob[1] < fb[3] and fb[1] < ob[3]:
+                        hits_f.append(i)
+                for a_, b_ in ranges(hits_f):
+                    if (b_ - a_ + 1) / fps >= 0.25:
+                        at(a_, b_, O['id'], f'перекрывает лицо в слое «{V["id"]}» — сдвиньте элемент выше/ниже головы или уведите сцену на полный экран',
+                           kind='перекрыто лицо')
+
+    # ---- pacing, micro-text (< 24 px @ 1080p) and simultaneous text clutter sensors (--pacing / --safe reels)
+    if do_pacing and N > 0:
+        min_px = max(12.0, max(film.W, film.H) * 0.0125)       # 24 px on 1080×1920, 15 px on 720×1280
+        active_texts_per_frame = [0] * N
+        seen_signatures = [set() for _ in range(N)]
+        for L in film.layers:
+            if L['type'] != 'text' or L['id'] in styled or L['id'] in stencils or not L.get('visible', True):
+                continue
+            fi = settled_mid.get(L['id'])
+            if fi is not None:
+                p_mid = place(film, L, fi / fps)
+                txt_mid = text_of(L, fi / fps)
+                if p_mid is not None and txt_mid.strip() and shown(L, fi / fps) >= 0.25:
+                    eff_sz = text_size_of(L, txt_mid) * p_mid[2]
+                    if eff_sz < min_px - 0.2:
+                        at(fi, fi, L['id'], f'мелкий текст ({eff_sz:.0f} px на экране, порог читаемости с телефона {min_px:.0f} px) — укрупните или уберите лишнюю подпись',
+                           kind='мелкий текст')
+            bs_l = boxes.get(L['id'])
+            if not bs_l:
+                continue
+            i0_t, i1_t = max(0, int(math.floor(L['in'] * fps))), min(N, int(math.ceil(L['out'] * fps)))
+            for i in range(i0_t, i1_t):
+                b = bs_l[i]
+                if b is not None and shown(L, i / fps) >= 0.35:
+                    sig = (L.get('text', ''), round(b[0] / 4), round(b[1] / 4))
+                    if sig not in seen_signatures[i]:
+                        seen_signatures[i].add(sig)
+                        active_texts_per_frame[i] += 1
+
+        clutter_frames = [i for i, cnt in enumerate(active_texts_per_frame) if cnt >= 5]
+        for a_, b_ in ranges(clutter_frames):
+            if (b_ - a_ + 1) / fps >= 0.6:
+                mx_c = max(active_texts_per_frame[a_:b_ + 1])
+                at(a_, b_, 'film', f'перегруз кадра: одновременно {mx_c} разных текстовых слоёв — зритель не успеет считать, разнесите по времени',
+                   kind='перегруз текста')
+
+        if film.duration >= 8.0:
+            from .render import segment_cut_times
+            visual_active = [False] * N
+            for L in film.layers:
+                if L['id'] in stencils or not L.get('visible', True) or L['type'] in ('captions', 'dust', 'noise'):
+                    continue
+                if L['type'] == 'camera':
+                    prev_c = None
+                    for i in range(N):
+                        c_now = (L['position'].at(i / fps), L['zoom'].at(i / fps))
+                        if prev_c is not None:
+                            dp = math.hypot(c_now[0][0] - prev_c[0][0], c_now[0][1] - prev_c[0][1], c_now[0][2] - prev_c[0][2])
+                            dz = abs(c_now[1] - prev_c[1]) / max(prev_c[1], 1.0)
+                            if dp > 1.2 or dz > 0.0006:
+                                visual_active[i] = True
+                        prev_c = c_now
+                    continue
+                if 0.05 < L['in'] < film.duration - 0.05:
+                    fi_in = min(N - 1, max(0, int(round(L['in'] * fps))))
+                    visual_active[fi_in] = True
+                if 0.05 < L['out'] < film.duration - 0.05:
+                    fi_out = min(N - 1, max(0, int(round(L['out'] * fps))))
+                    visual_active[fi_out] = True
+                if L['type'] == 'video' and L.get('segments'):
+                    for tc in segment_cut_times(L):
+                        fi_c = min(N - 1, max(0, int(round(tc * fps))))
+                        visual_active[fi_c] = True
+                if L['type'] in ('group', 'adjustment'):
+                    continue
+                bs_l = boxes.get(L['id'])
+                if not bs_l:
+                    continue
+                i0_l, i1_l = max(1, int(math.floor(L['in'] * fps))), min(N, int(math.ceil(L['out'] * fps)))
+                for i in range(i0_l, i1_l):
+                    b0, b1 = bs_l[i - 1], bs_l[i]
+                    if b0 is None or b1 is None or shown(L, i / fps) < 0.25:
+                        continue
+                    mv = max(abs(u - v) for u, v in zip(b0, b1))
+                    w0, w1 = max(1.0, b0[2] - b0[0]), max(1.0, b1[2] - b1[0])
+                    ds = abs(w1 - w0) / w0
+                    if mv > 1.5 or ds > 0.00065:
+                        visual_active[i] = True
+
+            dead_frames = [i for i, act in enumerate(visual_active) if not act]
+            for a_, b_ in ranges(dead_frames):
+                span_s = (b_ - a_ + 1) / fps
+                if span_s >= 6.5:
+                    at(a_, b_, 'film', f'{span_s:.1f} с без смены плана, крупности или визуального акцента — добавьте динамику камеры/масштаба, склейку или сцену',
+                       kind='статика')
+
     for L in film.layers:                                      # a picture bent by pins: folds, thinning, jumps (kadr/puppet.py)
         if L['type'] == 'puppet':
             from . import puppet

@@ -4,34 +4,35 @@ import difflib, json, math, os, re
 import yaml
 
 TRANS = {'fade_in', 'fade_out', 'wipe_in', 'wipe_out'}
-COMMON = {'id', 'type', 'position', 'z', 'scale', 'opacity', 'in', 'out', 'blend', 'rotation', 'blur', 'shadow', 'mask', 'filter',
+COMMON = {'id', 'type', 'position', 'shift', 'z', 'scale', 'opacity', 'in', 'out', 'blend', 'rotation', 'blur', 'shadow', 'mask', 'filter',
           'matte', 'effects', 'parent', 'anchor', 'skew', 'rotation_x', 'rotation_y', 'perspective', 'perspective_origin', 'backface',
-          'corner_pin', 'blur_space', 'visible', 'echo', 'posterize'} | TRANS
+          'corner_pin', 'blur_space', 'visible', 'echo', 'posterize', 'clip_effects'} | TRANS
 MATTES = ('alpha', 'alpha_inverted', 'luma', 'luma_inverted')
 BLENDS = {'normal', 'multiply', 'screen', 'overlay', 'soft-light', 'add', 'darken', 'lighten', 'color-dodge', 'color-burn', 'hard-light',
           'difference', 'exclusion', 'subtract', 'hue', 'saturation', 'color', 'luminosity',
           # AE stencils: everything under the layer (in its group / comp) shows only where the layer is — or is not
           'stencil-alpha', 'stencil-luma', 'silhouette-alpha', 'silhouette-luma'}
 TYPES = {
-    'camera': {'id', 'type', 'position', 'zoom', 'in', 'out'},
+    'camera': {'id', 'type', 'position', 'target', 'zoom', 'focus', 'aperture', 'max_blur', 'in', 'out'},
+    'adjustment': COMMON | {'size', 'radius'},
     'solid': COMMON | {'color', 'size'},
     'image': COMMON | {'src', 'size', 'crop', 'grade', 'flip', 'seq_offset', 'tile', 'tile_scale', 'tile_offset', 'cutout'},
-    'video': COMMON | {'src', 'size', 'crop', 'grade', 'flip', 'from', 'speed', 'volume', 'loop', 'until', 'delogo', 'loudness', 'max_gain', 'sound_to', 'audio_filter', 'time', 'frame_blend', 'stabilize', 'stab_of', 'cutout', 'reframe', 'reframe_of'},
-    'text': COMMON | {'text', 'font', 'weight', 'features', 'size', 'color', 'align', 'line_height', 'tracking', 'stroke', 'animate'},
+    'video': COMMON | {'src', 'size', 'crop', 'grade', 'flip', 'from', 'speed', 'volume', 'loop', 'until', 'delogo', 'loudness', 'max_gain', 'sound_to', 'audio_filter', 'time', 'frame_blend', 'stabilize', 'stab_of', 'cutout', 'reframe', 'reframe_of', 'duck_music', 'segments', 'crossfade', 'role', 'tonemap'},
+    'text': COMMON | {'text', 'font', 'weight', 'features', 'size', 'color', 'align', 'line_height', 'tracking', 'stroke', 'animate', 'max_width', 'fit_width', 'spans'},
     'gradient': COMMON | {'kind', 'stops', 'angle', 'center', 'radius', 'size', 'interpolate'},
     'noise': COMMON | {'frequency', 'octaves', 'seed', 'color', 'levels'},
     'shape': COMMON | {'shape', 'size', 'radius', 'points', 'd', 'fill', 'stroke', 'trim', 'arrow', 'anchor', 'closed', 'fill_rule',
                        'text', 'font', 'weight', 'features', 'font_size', 'tracking', 'align', 'line_height', 'along', 'along_offset',
-                       'paths', 'offset', 'repeat'},        # curves as data: kadr/paths.py
+                       'paths', 'round_corners', 'wiggle_paths', 'offset', 'repeat'},        # curves as data: kadr/paths.py
     'comp': COMMON | {'layers', 'size', 'time', 'speed', 'background', 'src'},
-    'group': COMMON | {'isolate'},                      # a null object: moves, scales, turns its children (parent: id)
+    'group': COMMON | {'isolate', 'layout'},            # a null object / auto-layout stack: moves, scales, turns its children (parent: id)
     'dust': COMMON | {'count', 'seed', 'color', 'drift', 'sizes', 'alphas'},
     'particles': COMMON | {'src', 'size', 'cell', 'mode', 'start', 'sweep', 'direction', 'wind', 'spread', 'turbulence', 'gravity',
                            'life', 'jitter', 'seed', 'shrink', 'crop', 'grade'},
     # particle systems (kadr/psys.py): what is born, flies and dies; points and the lines between them
     'emitter': COMMON | {'size', 'seed', 'prewarm', 'emit', 'particle', 'forces', 'collide', 'links'},
     'plexus': COMMON | {'size', 'seed', 'points', 'links', 'triangles', 'turn', 'lens', 'fade'},
-    'svg': COMMON | {'src', 'size', 'color'},                       # a vector picture from a file (kadr/svg.py)
+    'svg': COMMON | {'src', 'size', 'color', 'trim', 'stroke_width'},                       # a vector picture from a file (kadr/svg.py)
     'puppet': COMMON | {'src', 'cutout', 'pins', 'mesh'},            # a picture bent by pins (kadr/puppet.py)
     'chart': COMMON | {'size', 'kind', 'data', 'src', 'columns', 'progress', 'stagger', 'color', 'colors', 'range', 'axis', 'labels', 'values', 'font', 'weight',
                        'width', 'dots', 'smooth', 'head', 'fill', 'gap', 'round', 'hole', 'legend'},   # bars, a line, a pie from numbers (kadr/chart.py)
@@ -44,9 +45,13 @@ TYPES = {
                  'line_height', 'shadow', 'fade_in', 'fade_out'},
 }
 from . import safe as _safe
-_safe.ATTRS |= {k for keys in TYPES.values() for k in keys if k.isidentifier()}      # layer("id").anything a layer can have
-FILM_KEYS = {'size', 'fps', 'duration', 'background', 'words', 'audio', 'loudness', 'style', 'root', 'plugins', 'motion_blur', 'vars', 'poses'}
-AUDIO_KEYS = {'id', 'src', 'at', 'from', 'to', 'volume', 'loudness', 'role', 'duck', 'fade_in', 'fade_out', 'audio_filter', 'mute'}
+LAYER_REF_PROPS = {'x', 'y', 'w', 'h', 'ink_h', 'left', 'right', 'top', 'bottom', 'ink_top', 'ink_bottom',
+                   'world', 'at', 'start', 'end', 'out', 'in_', 'vx', 'vy', 'vz', 'speed',
+                   'word_x', 'word_y', 'word_w', 'word_h', 'word_left', 'word_right', 'word_top', 'word_bottom',
+                   'word_pos', 'word_size', 'word_box', 'path_pos', 'path_x', 'path_y', 'path_angle'}
+_safe.ATTRS |= {k for keys in TYPES.values() for k in keys if k.isidentifier()} | LAYER_REF_PROPS      # layer("id").anything a layer can have
+FILM_KEYS = {'size', 'fps', 'duration', 'background', 'words', 'words_of', 'audio', 'loudness', 'style', 'root', 'plugins', 'motion_blur', 'vars', 'poses', 'safe', 'avoid', 'avoid_faces', 'pacing'}
+AUDIO_KEYS = {'id', 'src', 'at', 'peak_at', 'from', 'to', 'segments', 'crossfade', 'speed', 'volume', 'loudness', 'max_gain', 'role', 'duck', 'duck_eq', 'duck_music', 'fade_in', 'fade_out', 'audio_filter', 'mute'}
 SIDES = {'left', 'right', 'top', 'bottom'}
 SHADOW = dict(blur=6.0, offset=(0.0, 2.0), opacity=0.7, color=(0, 0, 0))
 PATH_ITEM = {'shape', 'size', 'radius', 'points', 'd', 'closed', 'at', 'op', 'text', 'font', 'weight', 'features', 'font_size', 'tracking',
@@ -236,12 +241,61 @@ class LayerRef:
             from .render import place
             p = place(self._film, L, t)
             return (p[0], p[1]) if p is not None else L['position'].at(t)
-        if name in ('w', 'h'):                                 # its content's size at t, with its scale: a box that fits a text
-            from .render import content_size
+        if name in ('w', 'h', 'ink_h'):                        # its content's size at t, with its scale: a box that fits a text
+            from .render import content_size, text_ink_y, text_of, text_size_of
             sz = content_size(self._film, L, t)
             sc = L['scale'].at(t) if isinstance(L.get('scale'), Prop) else 1
             k = sc[0 if name == 'w' else 1] if isinstance(sc, tuple) else sc
-            return float(sz[0 if name == 'w' else 1]) * abs(k)
+            val = float(sz[0 if name == 'w' else 1]) * abs(k)
+            if name == 'ink_h' and L['type'] == 'text':
+                txt = text_of(L, t)
+                iy = text_ink_y(L['font'], text_size_of(L, txt), txt, L['align'], L['line_height'], L.get('tracking', 0.0), L.get('features', '')) if txt.strip() else None
+                if iy is not None:
+                    val *= (iy[1] - iy[0])
+            return val
+        if name in ('left', 'right', 'top', 'bottom', 'ink_top', 'ink_bottom'):
+            from .render import bbox, text_ink_y, text_of, text_size_of
+            b = bbox(self._film, L, t)
+            if b is None:
+                px, py = L['position'].at(t)
+                return float(px if name in ('left', 'right') else py)
+            x0, y0, x1, y1 = b
+            if L['type'] == 'text':
+                txt = text_of(L, t)
+                iy = text_ink_y(L['font'], text_size_of(L, txt), txt, L['align'], L['line_height'], L.get('tracking', 0.0), L.get('features', '')) if txt.strip() else None
+                if iy is not None:
+                    h_ = y1 - y0
+                    y0, y1 = y0 + h_ * iy[0], y0 + h_ * iy[1]
+            return float({'left': x0, 'right': x1, 'top': y0, 'ink_top': y0, 'bottom': y1, 'ink_bottom': y1}[name])
+        if name in ('vx', 'vy', 'vz', 'speed'):
+            from .render import layer_velocity
+            vx, vy, vz, spd = layer_velocity(self._film, L, t)
+            return {'vx': vx, 'vy': vy, 'vz': vz, 'speed': spd}[name]
+        if name in ('word_x', 'word_y', 'word_w', 'word_h', 'word_left', 'word_right', 'word_top', 'word_bottom',
+                    'word_pos', 'word_size', 'word_box'):
+            from .render import text_word_box
+
+            def _wfn(query, occurrence=1, _n=name):
+                x0, y0, x1, y1 = text_word_box(self._film, L, t, query, int(occurrence))
+                cx_, cy_, w_, h_ = (x0 + x1) * 0.5, (y0 + y1) * 0.5, x1 - x0, y1 - y0
+                if _n == 'word_box':
+                    return (x0, y0, x1, y1)
+                if _n == 'word_pos':
+                    return (cx_, cy_)
+                if _n == 'word_size':
+                    return (w_, h_)
+                return {'word_x': cx_, 'word_y': cy_, 'word_w': w_, 'word_h': h_,
+                        'word_left': x0, 'word_right': x1, 'word_top': y0, 'word_bottom': y1}[_n]
+            return _wfn
+        if name in ('path_pos', 'path_x', 'path_y', 'path_angle'):
+            from .render import shape_path_point
+
+            def _pfn(u, _n=name):
+                px_, py_, ang_ = shape_path_point(self._film, L, t, float(u))
+                if _n == 'path_pos':
+                    return (px_, py_)
+                return {'path_x': px_, 'path_y': py_, 'path_angle': ang_}[_n]
+            return _pfn
         if name in ('in_', 'start'):
             return L['in']
         if name in ('out', 'end'):
@@ -252,6 +306,46 @@ class LayerRef:
         if isinstance(v, (int, float, tuple, str)) and not isinstance(v, bool):
             return v
         raise ValueError(f'у слоя «{L["id"]}» нет свойства «{name}», на которое ссылается формула')
+
+
+def _follow_eval(film, t, lid, lag=0.10, bounce=0.25, prop='position', offset=None):
+    """Physical damped-spring follower tracking `layer(lid).<prop>` across time: stateless & frame-order independent
+    (exact Stieltjes convolution with the 2nd-order spring step response), supporting 1D numbers and 2D/3D points."""
+    lag_s = max(0.0, float(lag))
+    if lag_s <= 1e-4:
+        val = getattr(film.layer_ref(str(lid), float(t)), str(prop))
+    else:
+        b_cl = max(0.0, min(0.92, float(bounce)))
+        zeta = max(0.18, 1.0 - 0.82 * b_cl)
+        w0 = 2.4 / max(lag_s, 0.004)
+        dmp = 2.0 * zeta * w0
+        stf = w0 * w0
+        win = min(1.4, max(lag_s * 3.0, 6.2 / max(zeta * w0, 1.0)))
+        M = 20
+        # Non-uniform grid finer near s=0 where spring impulse peaks
+        grid = [win * ((k / M) ** 1.35) for k in range(M + 1)]
+        S = [spring(s, damping=dmp, stiffness=stf, mass=1.0) for s in grid]
+        acc = None
+        for k in range(M):
+            wk = S[k + 1] - S[k]
+            smid = 0.5 * (grid[k] + grid[k + 1])
+            vk = getattr(film.layer_ref(str(lid), float(t - smid)), str(prop))
+            if isinstance(vk, (list, tuple)):
+                acc = [wk * float(c) for c in vk] if acc is None else [a + wk * float(c) for a, c in zip(acc, vk)]
+            else:
+                acc = wk * float(vk) if acc is None else acc + wk * float(vk)
+        w_tail = 1.0 - S[-1]
+        v_tail = getattr(film.layer_ref(str(lid), float(t - grid[-1])), str(prop))
+        if isinstance(v_tail, (list, tuple)):
+            val = tuple(a + w_tail * float(c) for a, c in zip(acc, v_tail))
+        else:
+            val = float(acc + w_tail * float(v_tail))
+    if offset is not None:
+        if isinstance(val, (list, tuple)) and isinstance(offset, (list, tuple)):
+            return tuple(float(a) + float(b) for a, b in zip(val, offset))
+        if not isinstance(val, (list, tuple)) and isinstance(offset, (int, float)):
+            return float(val) + float(offset)
+    return val
 
 
 class Prop:
@@ -278,6 +372,8 @@ class Prop:
                 env['track'] = lambda lid, name=None, _t=t: _track().ref(film, lid, name, _t)             # footage: kadr/track.py
                 env['pose'] = lambda name, what, _t=t: film.pose(str(name), str(what), _t)                # a puppet's poses: film.poses
                 env['beat'] = lambda src=None, _t=t: _sound().beat_pos(film, _t, src)                     # where in the music's beats
+                env['follow'] = lambda lid, lag=0.10, bounce=0.25, prop='position', offset=None, _t=t: \
+                    _follow_eval(film, _t, lid, lag, bounce, prop, offset)
                 _depth.n = getattr(_depth, 'n', 0) + 1
                 try:
                     if _depth.n > 48:
@@ -357,6 +453,9 @@ class Film:
         bg = f.get('background', '#000000')
         self.background = color(bg) if bg is not None else None          # None (a comp's default): transparent
         self.words = parent.words if parent is not None and not f.get('words') else self.load_words(f.get('words'))
+        self._words_of = str(f['words_of']).strip() if f.get('words_of') else None
+        if self._words_of and self.words:
+            self.words = self._remap_words_from_raw(self.words, self._words_of, raw)
         from . import plugins
         named = [os.path.join(self.dir, os.path.expanduser(str(p))) for p in self._film_plugins]            # next to the document, not under root
         plugins.load(film=named)
@@ -376,7 +475,8 @@ class Film:
         if 'duration' in f:
             self.duration = self.time(f['duration'], 'film.duration')
         else:
-            self.duration = shots_end or (self.words[-1][2] + 0.5 if self.words else 5.0)
+            seg_end = self._auto_segments_end(raw)
+            self.duration = shots_end or seg_end or (self.words[-1][2] + 0.5 if self.words else 5.0)
         # a comp that names no duration has no end of its own: a layer in it without `out` lives as long as the comp
         # layer shows it (it used to end at the guess above — 5 s without a voice-over — and the comp went empty there,
         # silently; `time: =t` ran past it at once)
@@ -385,6 +485,15 @@ class Film:
             from .shots import clamp
             shot_layers = clamp(shot_layers, self.duration)
         self.loudness = f.get('loudness', -16)
+        self.safe = f.get('safe')
+        self.avoid_faces = bool(f.get('avoid_faces', False))
+        self.pacing = bool(f.get('pacing', False))
+        self.avoid = []
+        for bi, bx in enumerate(f.get('avoid') or []):
+            if isinstance(bx, (list, tuple)) and len(bx) == 4:
+                self.avoid.append(tuple(map(float, bx)))
+            else:
+                self.issue('error', f'film.avoid[{bi}]: нужен прямоугольник [x0, y0, x1, y1] в px кадра', 'film.avoid')
         mb = f.get('motion_blur', parent.motion_blur if parent is not None else None)
         if mb is True:                                         # `motion_blur: true` — the usual 180° shutter ({} read as «off»)
             mb = {'shutter': 180}
@@ -407,15 +516,34 @@ class Film:
         listed, masks = [], {}
         for i, L in enumerate(shot_layers + (raw.get('layers') or [])):
             lid = str(L.get('id', f'layer{i}'))
-            if isinstance(L.get('mask'), dict):                # a mask drawn as a curve: a hidden shape that is the layer's matte
-                L, shape = self.curve_mask(lid, L)
+            L = dict(L)
+            helpers, mlist = [], []
+            if L.get('matte') is not None:
+                raw_m = L.pop('matte')
+                mlist += list(raw_m) if isinstance(raw_m, (list, tuple)) else [raw_m]
+            if L.get('type') == 'adjustment' and L.get('size') is not None:
+                box_s = {'id': f'{lid}.adjbox', 'type': 'shape', 'shape': 'rect', 'anchor': 'center', 'fill': '#ffffff',
+                         'size': L['size'], 'radius': L.get('radius', 0), 'position': L.get('position', [self.W / 2, self.H / 2])}
+                for k_ in ('in', 'out', 'rotation', 'scale', 'shift', 'parent', 'skew', 'rotation_x', 'rotation_y', 'perspective', 'corner_pin'):
+                    if k_ in L:
+                        box_s[k_] = L[k_]
+                masks[box_s['id']] = lid
+                helpers.append((box_s['id'], box_s))
+                mlist.append({'src': box_s['id'], 'mode': 'alpha'})
+            if isinstance(L.get('mask'), dict):                # a mask drawn as a curve: composes cleanly with cutout & matte
+                L, shape, m_entry = self.curve_mask(lid, L)
                 masks[shape['id']] = lid
-                listed += [(lid, L), (shape['id'], shape)]
-            elif L.get('cutout') and L.get('type') != 'puppet':   # the person cut out (kadr matte): a hidden copy playing the matte (a puppet reads its cut-out itself)
-                L, hidden = self.cutout(lid, L)
-                listed += [(lid, L)] + ([(hidden['id'], hidden)] if hidden else [])
-            else:
-                listed.append((lid, L))
+                helpers.append((shape['id'], shape))
+                mlist.append(m_entry)
+            if L.get('cutout') and L.get('type') != 'puppet':  # the person cut out (kadr matte): composes cleanly with mask & matte
+                L, hidden, m_entry = self.cutout(lid, L)
+                if hidden:
+                    helpers.append((hidden['id'], hidden))
+                    mlist.append(m_entry)
+            if mlist:
+                L['matte'] = mlist[0] if len(mlist) == 1 else mlist
+            listed.append((lid, L))
+            listed += helpers
         for lid, L in listed:
             if lid in ids:
                 self.issue('error', 'id повторяется', lid)
@@ -437,6 +565,10 @@ class Film:
             elif src == lid:
                 self.issue('error', 'matte: слой не может быть маской самому себе', lid)
         self._by_id = {L['id']: L for L in self.layers}
+        if self._words_of:
+            audio_ids = {a['id'] for a in self.audio if a.get('id')}
+            if self._words_of not in self._by_id and self._words_of not in audio_ids:
+                self.issue('error', f'film.words_of: нет видео-слоя или аудио-дорожки с id «{self._words_of}»', 'film.words_of')
         self.check_links()
         for lid, src in self._maps:                            # an effect's second picture: a layer of this composition
             if src not in ids:
@@ -458,7 +590,14 @@ class Film:
                     break
                 seen.add(q['id'])
                 q = q.get('parent_layer')
+        self._apply_group_layouts()
         self.camera = next((L for L in self.layers if L['type'] == 'camera'), None)
+        if self.camera is not None and self.camera.get('target_layer'):
+            tl = self.camera['target_layer']
+            if tl not in self._by_id:
+                self.issue('error', f'camera.target: нет слоя «{tl}» в этой композиции', self.camera['id'], tl, ids)
+            elif tl == self.camera['id']:
+                self.issue('error', 'camera.target: камера не может целиться сама в себя', self.camera['id'])
         errors = [x for x in self.issues if x.level == 'error']
         if errors and parent is None:
             raise DocError(errors)
@@ -516,26 +655,168 @@ class Film:
                 msg += f' (может быть, {near[0]}?)'
         self.issues.append(Issue(level, msg, where))
 
+    def resolve_fonts(self, raw_font, weight=None, lid='', fallback_on_err=False):
+        """resolve relative font files against film.root (enforcing may_read), validate existence, and attach #wght="""
+        from .render import font_file
+        items = [str(x) for x in (raw_font if isinstance(raw_font, list) else [raw_font])]
+        out = []
+        for raw in items:
+            path, sep, axes = raw.partition('#')
+            looks_path = ('/' in path or '\\' in path or path.lower().endswith(('.ttf', '.otf', '.ttc')))
+            if not os.path.isabs(path) and (looks_path or os.path.isfile(os.path.join(self.root, path))):
+                path = self.resolve(path)
+            elif os.path.isabs(path):
+                if not self.may_read(path) and not any(os.path.realpath(path).startswith(os.path.realpath(d) + os.sep) for d in ('C:/Windows/Fonts', '/System/Library/Fonts', '/Library/Fonts', '/usr/share/fonts', '/usr/local/share/fonts') if os.path.exists(d)):
+                    path = self.resolve(path)
+            try:
+                font_file(path)
+            except (FileNotFoundError, OSError) as e:
+                self.issue('error', str(e), lid)
+                if fallback_on_err:
+                    return 'Arial'
+            tag = f'#wght={float(weight):g}' if weight is not None else (f'#{axes}' if sep else '')
+            out.append(path + tag)
+        return '|'.join(out)
+
+    def _parse_duck_music(self, val, where):
+        if val is None or val is False:
+            return 0.0
+        if val is True:
+            return -60.0
+        try:
+            v = float(val)
+            return -abs(v) if v != 0 else 0.0
+        except (TypeError, ValueError):
+            self.issue('error', 'duck_music: true, false или ослабление в дБ (например -18)', where)
+            return 0.0
+
     def parse_audio(self, a, i):
         where = f'film.audio[{i}]'
         for k in a:
             if k not in AUDIO_KEYS:
                 self.issue('error', f'неизвестное поле «{k}»', where, k, AUDIO_KEYS)
         src = self.resolve(a['src'])
-        if not os.path.exists(src):
+        exists = os.path.exists(src)
+        if not exists:
             self.issue('error', f'нет файла {a["src"]}', where)
         role = a.get('role', 'voice')
         if role not in ('voice', 'music', 'fx'):
             self.issue('error', f'role «{role}»: нужно voice, music или fx', where)
         dflt = {'voice': -17.0, 'music': -32.0, 'fx': None}.get(role)
+        start = self.time(a.get('from', 0), where)
+        end = self.time(a['to'], where) if 'to' in a else None
+        if 'at' in a and 'peak_at' in a:
+            self.issue('error', 'у дорожки указаны и at, и peak_at — оставьте одно', where)
+        if 'peak_at' in a:
+            target = self.time(a['peak_at'], where)
+            off = 0.0
+            if exists:
+                try:
+                    off = _sound().peak_offset(src, start, end)
+                except ValueError as e:
+                    self.issue('error', str(e), where)
+            at_val = target - off
+        else:
+            at_val = self.time(a.get('at', 0), where)
+        deq = a.get('duck_eq', False)
+        duck_eq = -4.0 if deq is True else (0.0 if deq is False or deq is None else -abs(float(deq)))
+        segs = self._parse_segments(a.get('segments'), f'{where}.segments') if a.get('segments') is not None else None
+        spd_a = float(a.get('speed', 1.0))
+        if spd_a <= 0:
+            self.issue('error', 'speed должен быть > 0', where)
+            spd_a = 1.0
         return dict(id=str(a['id']) if a.get('id') is not None else None,   # a name for formulas and sound layers: amp("id")
                     mute=bool(a.get('mute', False)),            # heard by formulas and sound layers, not put into the film's sound
-
-                    src=src, role=role, at=self.time(a.get('at', 0), where), start=self.time(a.get('from', 0), where),
-                    end=self.time(a['to'], where) if 'to' in a else None, volume=float(a.get('volume', 0)),
-                    loudness=a.get('loudness', dflt), duck=float(a.get('duck', -6 if role == 'music' else 0)),
+                    src=src, role=role, at=at_val, start=start,
+                    end=end, segments=segs, speed=spd_a, crossfade=max(0.0, float(a.get('crossfade', 0.012))),
+                    volume=float(a.get('volume', 0)),
+                    loudness=a.get('loudness', dflt), max_gain=float(a.get('max_gain', 99)),
+                    duck=float(a.get('duck', -6 if role == 'music' else 0)),
+                    duck_eq=duck_eq, duck_music=self._parse_duck_music(a.get('duck_music'), where),
                     fade_in=float(a.get('fade_in', 0)), fade_out=float(a.get('fade_out', 0)), where=where,
                     audio_filter=self.audio_filter(a.get('audio_filter'), where))       # any ffmpeg audio filter chain: eq, compressor, echo, pitch…
+
+    def _parse_segments(self, raw_segs, where):
+        if not isinstance(raw_segs, (list, tuple)) or not raw_segs:
+            self.issue('error', 'segments: нужен непустой список пар [[от, до], …] в секундах исходника', where)
+            return None
+        out = []
+        for idx, pair in enumerate(raw_segs):
+            if not (isinstance(pair, (list, tuple)) and len(pair) == 2):
+                self.issue('error', f'segments[{idx}]: нужна пара [от, до] в секундах исходника', where)
+                continue
+            try:
+                s0, s1 = float(pair[0]), float(pair[1])
+            except (TypeError, ValueError):
+                self.issue('error', f'segments[{idx}]: границы должны быть числами секунд исходника', where)
+                continue
+            if s0 < 0 or s1 <= s0 + 0.005:
+                self.issue('error', f'segments[{idx}]: [{s0}, {s1}] — конец сегмента должен быть больше начала (≥ 0)', where)
+                continue
+            out.append((s0, s1))
+        return tuple(out) if out else None
+
+    @staticmethod
+    def _auto_segments_end(raw):
+        best = 0.0
+        for L in (raw.get('layers') or []):
+            if isinstance(L, dict) and L.get('type') == 'video' and isinstance(L.get('segments'), (list, tuple)):
+                try:
+                    t_in = float(L.get('in', 0.0))
+                    spd = max(1e-6, float(L.get('speed', 1.0)))
+                    tot = sum(max(0.0, float(b) - float(a)) for a, b in L['segments'] if isinstance(a, (int, float)) and isinstance(b, (int, float)))
+                    best = max(best, t_in + tot / spd)
+                except Exception:
+                    pass
+        return best
+
+    @staticmethod
+    def _remap_words_from_raw(words, target_id, raw):
+        """Map raw-source Whisper/Groq words [(norm, s, e, txt)] onto the edited film timeline of layer/audio `target_id`
+        (`segments` + `speed` + `in`/`at` + `from`), dropping words that fall inside cut-out pauses or bad takes."""
+        src_entry, is_audio = None, False
+        for L in (raw.get('layers') or []):
+            if isinstance(L, dict) and str(L.get('id', '')) == target_id:
+                src_entry = L
+                break
+        if src_entry is None:
+            for A in ((raw.get('film') or {}).get('audio') or []):
+                if isinstance(A, dict) and str(A.get('id', '')) == target_id:
+                    src_entry, is_audio = A, True
+                    break
+        if src_entry is None:
+            return words
+        try:
+            t_in = float(src_entry.get('at' if is_audio else 'in', 0.0))
+            spd = max(1e-6, float(src_entry.get('speed', 1.0)))
+            raw_segs = src_entry.get('segments')
+            if isinstance(raw_segs, (list, tuple)) and raw_segs:
+                segs = [(float(a), float(b)) for a, b in raw_segs if float(b) > float(a)]
+            else:
+                s0 = float(src_entry.get('from', 0.0))
+                s1 = float(src_entry.get('to' if is_audio else 'until', 1e9) or 1e9)
+                segs = [(s0, s1)]
+        except Exception:
+            return words
+        if not segs:
+            return words
+        cum = []
+        acc = 0.0
+        for a, b in segs:
+            cum.append((a, b, acc))
+            acc += (b - a)
+        mapped = []
+        for nw, ws, we, raw_w in words:
+            mid = 0.5 * (ws + we)
+            for a, b, before in cum:
+                # Allow 40 ms tolerance at segment borders so words right on a cut edge aren't dropped
+                if a - 0.04 <= mid <= b + 0.04:
+                    ns = t_in + (before + max(0.0, min(b - a, ws - a))) / spd
+                    ne = t_in + (before + max(0.01, min(b - a, we - a))) / spd
+                    if ne > ns:
+                        mapped.append((nw, round(ns, 4), round(ne, 4), raw_w))
+                    break
+        return mapped
 
     # ---------- words ----------
     def load_words(self, src):
@@ -619,12 +900,17 @@ class Film:
                 self.issue('error', f'нужно число, а не «{x}»', where)
                 return 0.0
 
+        if isinstance(v, (list, tuple)) and any(isinstance(c, str) and c.startswith('=') for c in v):
+            if dim and len(v) != dim:
+                self.issue('error', f'нужно {dim} числа, а не {len(v)}', where)
+            parts = [f'({c[1:]})' if isinstance(c, str) and c.startswith('=') else repr(float(c)) for c in v]
+            v = '=[' + ', '.join(parts) + ']'
         if isinstance(v, str) and v.startswith('='):
             src = re.sub(r'wiggle\(([^)]*)\)', r'wiggle(\1, t=t)', v[1:])     # wiggle needs the frame's time
             try:
                 p = Prop(expr=_safe.compile_formula(src, where))     # a formula only counts: kadr/safe.py
                 heard = re.search(r'(?<![\w.])(amp|band|track)\(', src) is not None
-                if 'layer(' in src or 'var(' in src or 'pose(' in src or heard:  # checked when every layer is known (check_links)
+                if 'layer(' in src or 'follow(' in src or 'var(' in src or 'pose(' in src or heard:  # checked when every layer is known (check_links)
                     self._links.append((where, src))
                 if heard:                                      # a layer that jumps with a sound or rides footage is meant to (kadr check: not a jerk)
                     self.__dict__.setdefault('sound_driven', set()).add(where.split('.')[0])
@@ -678,7 +964,17 @@ class Film:
                 self.issue('error', f'у слоя {t} нет свойства «{k}»', lid, k, allowed)
         out = dict(id=lid, type=t, raw=L, parent=self)
         out['in'] = self.time(L['in'], lid) if 'in' in L else 0.0
-        out['out'] = self.time(L['out'], lid) if 'out' in L else (math.inf if getattr(self, '_open_end', False) else self.duration)
+        if 'out' in L:
+            out['out'] = self.time(L['out'], lid)
+        elif t == 'video' and isinstance(L.get('segments'), (list, tuple)) and L['segments']:
+            try:
+                spd_ = max(1e-6, float(L.get('speed', 1.0)))
+                sdur = sum(max(0.0, float(b) - float(a)) for a, b in L['segments']) / spd_
+                out['out'] = out['in'] + sdur
+            except Exception:
+                out['out'] = math.inf if getattr(self, '_open_end', False) else self.duration
+        else:
+            out['out'] = math.inf if getattr(self, '_open_end', False) else self.duration
         ec = L.get('echo')                                     # After Effects' Echo: the layer as it was a moment ago, under itself
         out['echo'] = None
         if ec is not None:
@@ -706,19 +1002,45 @@ class Film:
             out[k] = w
         if t == 'camera':
             out['position'] = self.prop(L.get('position', [0, 0, 0]), f'{lid}.position', 3)
+            out['target'], out['target_layer'] = None, None
+            if 'target' in L and L['target'] is not None:
+                tg = L['target']
+                if isinstance(tg, str) and not tg.startswith('='):
+                    out['target_layer'] = tg.strip()
+                else:
+                    out['target'] = self.prop(tg, f'{lid}.target')
             out['zoom'] = self.prop(L.get('zoom', 1000), f'{lid}.zoom')
-            return out
+            out['focus'] = self.prop(L['focus'], f'{lid}.focus') if 'focus' in L else None
+            out['aperture'] = self.prop(L.get('aperture', 0), f'{lid}.aperture')
+            out['max_blur'] = float(L.get('max_blur', 48))
+            return self.stamp_in(out)
+        out['clip_effects'] = bool(L.get('clip_effects', True))
         out['z'] = self.prop(L['z'], f'{lid}.z') if 'z' in L else None
         default_pos = [0, 0] if ('z' in L or t == 'shape') else ([self.W / 2, self.H * 0.9] if t == 'captions' else [self.W / 2, self.H / 2])
         if t == 'group':                                       # a group's children live in frame px; it turns around `anchor`
             out['pivot'] = self.prop(L.get('anchor', [self.W / 2, self.H / 2]), f'{lid}.anchor', 2)
-            if not out['pivot'].animated:
+            if not out['pivot'].animated and 'z' not in L:
                 default_pos = list(out['pivot'].value)
-            elif 'position' not in L:
+            elif out['pivot'].animated and 'position' not in L:
                 self.issue('error', 'у группы с анимированным anchor нужна position', lid)
+            lay = L.get('layout')
+            out['layout'] = None
+            if lay is not None:
+                lay = {'dir': str(lay)} if isinstance(lay, str) else lay
+                if not isinstance(lay, dict) or any(k not in ('dir', 'gap', 'align') for k in lay):
+                    self.issue('error', 'layout: {dir: column | row, gap: px, align: center | left | right | top | bottom}', lid)
+                else:
+                    d_ = lay.get('dir', 'column')
+                    al_ = lay.get('align', 'center')
+                    if d_ not in ('column', 'row'):
+                        self.issue('error', f'layout.dir «{d_}»: column или row', lid)
+                    if al_ not in ('center', 'left', 'right', 'top', 'bottom'):
+                        self.issue('error', f'layout.align «{al_}»: center, left, right, top или bottom', lid)
+                    out['layout'] = {'dir': d_, 'gap': float(lay.get('gap', 20)), 'align': al_}
         elif t != 'shape' and 'anchor' in L:                   # pivot of scale/rotation in content px (AE anchor point), animatable
             out['pivot'] = self.prop(L['anchor'], f'{lid}.anchor', 2)
         out['position'] = self.prop(L.get('position', default_pos), f'{lid}.position', 2)
+        out['shift'] = self.prop(L['shift'], f'{lid}.shift', 2) if 'shift' in L else None
         out['scale'] = self.prop(L.get('scale', 1), f'{lid}.scale')       # a number or [sx, sy] (−1 mirrors)
         out['rotation'] = self.prop(L['rotation'], f'{lid}.rotation') if 'rotation' in L else None
         out['skew'] = self.prop(L['skew'], f'{lid}.skew') if 'skew' in L else None              # degrees, along x
@@ -757,14 +1079,18 @@ class Film:
             if k not in GRADE or k == 'balance':
                 self.issue('error', f'filter.{k}: есть brightness, contrast, saturation, sepia, gamma', lid, k, GRADE)
         out['opacity'] = self.prop(L.get('opacity', 1), f'{lid}.opacity')
-        mt = L.get('matte')                                    # track matte: another layer's alpha or brightness
-        if mt is not None:
-            mt = {'src': str(mt)} if not isinstance(mt, dict) else {'src': str(mt.get('src', mt.get('layer', ''))), 'mode': mt.get('mode', 'alpha')}
-            mt.setdefault('mode', 'alpha')
-            if mt['mode'] not in MATTES:
-                self.issue('error', f'matte.mode «{mt["mode"]}»', lid, mt['mode'], MATTES)
-            self._mattes.append((lid, mt['src']))
-        out['matte'] = mt
+        mt_raw = L.get('matte')                                # track matte (one or a composable stack: cutout + mask + matte)
+        mattes = []
+        if mt_raw is not None:
+            for item in (mt_raw if isinstance(mt_raw, (list, tuple)) else [mt_raw]):
+                one = {'src': str(item)} if not isinstance(item, dict) else {'src': str(item.get('src', item.get('layer', ''))), 'mode': item.get('mode', 'alpha')}
+                one.setdefault('mode', 'alpha')
+                if one['mode'] not in MATTES:
+                    self.issue('error', f'matte.mode «{one["mode"]}»', lid, one['mode'], MATTES)
+                self._mattes.append((lid, one['src']))
+                mattes.append(one)
+        out['mattes'] = mattes
+        out['matte'] = mattes[0] if mattes else None
         out['effects'] = []
         for n, fx in enumerate(L.get('effects') or []):
             name = fx.get('type') if isinstance(fx, dict) else fx
@@ -788,8 +1114,10 @@ class Film:
                 if not getattr(d[0], 'takes_map', False):
                     self.issue('error', f'effects[{n}] {name}: этот шейдер не берёт вторую картинку (map)', lid)
                 else:
-                    e['map'] = str(got['map'])
-                    self._maps.append((lid, e['map']))
+                    mname = str(got['map'])
+                    e['map'] = 'backdrop' if mname in ('backdrop', 'canvas') else mname
+                    if e['map'] != 'backdrop':
+                        self._maps.append((lid, e['map']))
             out['effects'].append(e)
         out['effects'] = out['effects'] or None
         # `filter` is the layer's own picture, graded before any effect sees it: a green screen that saturation has
@@ -860,6 +1188,20 @@ class Film:
                         out['stab'] = None
                 out['from'] = self.time(L.get('from', 0), lid)
                 out['speed'] = float(L.get('speed', 1))
+                if out['speed'] <= 0:
+                    self.issue('error', 'speed должен быть > 0', lid)
+                    out['speed'] = 1.0
+                out['segments'] = self._parse_segments(L['segments'], f'{lid}.segments') if L.get('segments') is not None else None
+                out['crossfade'] = max(0.0, float(L.get('crossfade', 0.012)))
+                out['role'] = L.get('role', 'fx')
+                if out['role'] not in ('voice', 'fx', 'music'):
+                    self.issue('error', f'role «{out["role"]}»: нужно voice, fx или music', lid)
+                    out['role'] = 'fx'
+                tm = L.get('tonemap', 'auto')
+                if tm not in ('auto', True, False):
+                    self.issue('error', f'tonemap «{tm}»: нужно auto, true или false', lid)
+                    tm = 'auto'
+                out['tonemap'] = tm
                 # Time Remap: the source second shown at each film time — keys ({0: 0, 1: 0.2, 2: 3}: slow, then fast),
                 # a formula, a hold (ease: hold), backwards. Then `from` / `speed` are not used and the clip is silent
                 out['remap'] = self.prop(L['time'], f'{lid}.time') if 'time' in L else None
@@ -872,6 +1214,7 @@ class Film:
                 out['delogo'] = tuple(map(int, L['delogo'])) if 'delogo' in L else None
                 out['sound_to'] = self.time(L['sound_to'], lid) if 'sound_to' in L else None   # source time where its sound stops
                 out['audio_filter'] = self.audio_filter(L.get('audio_filter'), lid)
+                out['duck_music'] = self._parse_duck_music(L.get('duck_music'), lid)
         elif t == 'shape':
             out.update(self.outline(L, lid, lid))
             if 'paths' in L:                                   # Merge Paths: outlines joined, cut, crossed one after another
@@ -891,18 +1234,40 @@ class Film:
                     out['paths'].append(one)
                 if not out['paths']:
                     self.issue('error', 'paths: пустой список', lid)
+            out['round_corners'] = self.prop(L['round_corners'], f'{lid}.round_corners') if 'round_corners' in L else None
+            wp = L.get('wiggle_paths')
+            out['wiggle_paths'] = None
+            if wp is not None:
+                wp = {'size': wp} if not isinstance(wp, dict) else wp
+                for k in wp:
+                    if k not in ('size', 'detail', 'speed', 'seed'):
+                        self.issue('error', f'wiggle_paths: нет поля «{k}»', lid, k, {'size', 'detail', 'speed', 'seed'})
+                out['wiggle_paths'] = {
+                    'size': self.prop(wp.get('size', 6), f'{lid}.wiggle_paths.size'),
+                    'detail': self.prop(wp.get('detail', 24), f'{lid}.wiggle_paths.detail'),
+                    'speed': float(wp.get('speed', 0)),
+                    'seed': int(wp.get('seed', 1)),
+                }
             out['offset'] = self.prop(L['offset'], f'{lid}.offset') if 'offset' in L else None   # Offset Paths, px
             # a shape's `position` is where its own (0, 0) goes — a rect's top left corner — while a picture, a text and
             # a video are placed by their middle. `anchor: center` puts a rect / ellipse by its middle too
             an = L.get('anchor', [0, 0])
-            if isinstance(an, str):
-                if an != 'center' or out['shape'] not in ('rect', 'ellipse') or out['size'].keys or out['size'].expr is not None:
+            out['anchor_center'] = False
+            if isinstance(an, str) and not an.startswith('='):
+                if an != 'center' or out['shape'] not in ('rect', 'ellipse'):
                     self.issue('error', f'anchor: «{an}» — у фигуры это [x, y] в её собственных пикселях или слово center '
-                                        f'(только rect и ellipse с постоянным size: точка опоры в середине, position ставит середину)', lid)
+                                        f'(только rect и ellipse: точка опоры в середине, position ставит середину)', lid)
+                    an = [0, 0]
+                elif out['size'].keys or out['size'].expr is not None:
+                    out['anchor_center'] = True
                     an = [0, 0]
                 else:
                     an = [out['size'].value[0] / 2, out['size'].value[1] / 2]
-            L = {**L, 'anchor': list(an)} if 'anchor' in L else L
+            L_rep_an = an
+            if isinstance(an, (dict, str)) or (isinstance(an, (list, tuple)) and any(isinstance(c, str) and c.startswith('=') for c in an)):
+                an_val = self.prop(an, f'{lid}.anchor', 2)
+            else:
+                an_val = tuple(map(float, an))
             rp = L.get('repeat')
             out['repeat'] = None
             if rp is not None:                                 # Repeater
@@ -914,17 +1279,42 @@ class Film:
                                  'offset': self.prop(rp.get('offset', [0, 0]), f'{lid}.repeat.offset', 2),
                                  'rotation': self.prop(rp.get('rotation', 0), f'{lid}.repeat.rotation'),
                                  'scale': self.prop(rp.get('scale', 1), f'{lid}.repeat.scale'),
-                                 'anchor': self.prop(rp.get('anchor', L.get('anchor', [0, 0])), f'{lid}.repeat.anchor', 2),
+                                 'anchor': self.prop(rp.get('anchor', L_rep_an), f'{lid}.repeat.anchor', 2),
                                  'opacity': self.prop(rp.get('opacity', [1, 1]), f'{lid}.repeat.opacity', 2)}
             out['fill'] = self.paint(L['fill'], f'{lid}.fill') if L.get('fill') else None
             st = L.get('stroke')
-            out['stroke'] = None if not st else dict(color=self.paint(st.get('color', '#ffffff'), f'{lid}.stroke.color'), width=float(st.get('width', 2)),
-                                                     cap=st.get('cap', 'round'), join=st.get('join', 'round'),
-                                                     dash=tuple(map(float, st['dash'])) if st.get('dash') else None,
-                                                     dash_offset=self.prop(st.get('dash_offset', 0), f'{lid}.stroke.dash_offset'))   # marching ants
+            if st:
+                for k_ in st:
+                    if k_ not in ('color', 'width', 'cap', 'join', 'dash', 'dash_offset', 'taper', 'align'):
+                        self.issue('error', f'stroke: нет поля «{k_}»', lid, k_, {'color', 'width', 'cap', 'join', 'dash', 'dash_offset', 'taper', 'align'})
+                al_st = st.get('align', 'center')
+                if al_st not in ('center', 'inside', 'outside'):
+                    self.issue('error', f'stroke.align «{al_st}»: center, inside или outside', lid)
+                    al_st = 'center'
+                tp = st.get('taper')
+                tp_s, tp_e, tp_m = 0, 0, 0
+                if tp is not None:
+                    if isinstance(tp, dict):
+                        for k_ in tp:
+                            if k_ not in ('start', 'end', 'min_width'):
+                                self.issue('error', f'stroke.taper: нет поля «{k_}»', lid, k_, {'start', 'end', 'min_width'})
+                        tp_s, tp_e, tp_m = tp.get('start', 0.4), tp.get('end', 0.4), tp.get('min_width', 0.0)
+                    elif isinstance(tp, (list, tuple)) and len(tp) == 2:
+                        tp_s, tp_e = tp[0], tp[1]
+                    else:
+                        tp_s, tp_e = tp, tp
+                out['stroke'] = dict(color=self.paint(st.get('color', '#ffffff'), f'{lid}.stroke.color'), width=float(st.get('width', 2)),
+                                     cap=st.get('cap', 'round'), join=st.get('join', 'round'), align=al_st,
+                                     dash=tuple(map(float, st['dash'])) if st.get('dash') else None,
+                                     dash_offset=self.prop(st.get('dash_offset', 0), f'{lid}.stroke.dash_offset'),
+                                     taper_start=self.prop(tp_s, f'{lid}.stroke.taper.start'),
+                                     taper_end=self.prop(tp_e, f'{lid}.stroke.taper.end'),
+                                     taper_min=self.prop(tp_m, f'{lid}.stroke.taper.min_width'))
+            else:
+                out['stroke'] = None
             out['trim'] = self.prop(L.get('trim', [0, 1]), f'{lid}.trim', 2)          # draw-on: [start, end] of the outline, 0..1
             out['arrow'] = L.get('arrow')                                              # 'end' | 'start' | 'both'
-            out['anchor'] = tuple(map(float, an))                                       # the shape's point that sits at `position` (and the pivot of scale / rotation), shape px
+            out['anchor'] = an_val                                                     # the shape's point that sits at `position` (and the pivot of scale / rotation), shape px
             out['fill_rule'] = L.get('fill_rule', 'nonzero')                          # evenodd: overlaps cut holes (SVG)
             if out['fill_rule'] not in ('nonzero', 'evenodd'):
                 self.issue('error', 'fill_rule: nonzero или evenodd', lid)
@@ -940,8 +1330,8 @@ class Film:
                 out['film']._to_parent = lambda tc, a=out['in'], t0=out['time'].value, sp=out['speed']: a + (tc - t0) / sp
         elif t == 'gradient':
             out['kind'] = L.get('kind', 'linear')
-            if out['kind'] not in ('linear', 'radial'):
-                self.issue('error', f'kind «{out["kind"]}»: нужно linear или radial', lid)
+            if out['kind'] not in ('linear', 'radial', 'conic'):
+                self.issue('error', f'kind «{out["kind"]}»: нужно linear, radial или conic', lid)
             out['stops'] = tuple((float(st[0]), color(st[1]), float(st[2]) if len(st) > 2 else 1.0) for st in L.get('stops', []))
             if len(out['stops']) < 2:
                 self.issue('error', 'нужно хотя бы две точки stops: [позиция 0..1, цвет, прозрачность]', lid)
@@ -1120,6 +1510,12 @@ class Film:
             out['drift'] = tuple(map(float, L.get('drift', [0.15, 0.5, -0.08, -0.33])))   # px/frame: x from..to, y from..to
             out['sizes'] = tuple(map(float, L.get('sizes', [1.2, 3.4, 6, 16])))           # small from..to, big from..to (px)
             out['alphas'] = tuple(map(float, L.get('alphas', [0.14, 0.44, 0.05])))         # small from..to, big
+            for key, n_, what in (('drift', 4, 'x от, x до, y от, y до (px за кадр)'), ('sizes', 4, 'мелкие от, до, крупные от, до (px)'),
+                                  ('alphas', 3, 'мелкие от, до, крупные')):
+                if len(out[key]) != n_:                     # the renderer unpacks exactly these counts
+                    self.issue('error', f'{key}: нужно {n_} числа — {what}', lid, key)
+                    out[key] = tuple(map(float, {'drift': [0.15, 0.5, -0.08, -0.33], 'sizes': [1.2, 3.4, 6, 16],
+                                                 'alphas': [0.14, 0.44, 0.05]}[key]))
         elif t == 'noise':
             fq = L.get('frequency', 0.85)
             out['frequency'] = tuple(map(float, fq)) if isinstance(fq, (list, tuple)) else (float(fq), float(fq))
@@ -1136,11 +1532,7 @@ class Film:
                 out['text'] = ''                                    # drawn from text_expr at each frame
             if t == 'text' and L.get('animate'):
                 out['animate'] = self.animator(L['animate'], lid)
-            fonts = L.get('font', 'Arial')                     # a list: fallback for characters the first font lacks
-            fonts = [str(x) for x in (fonts if isinstance(fonts, list) else [fonts])]
-            if 'weight' in L:                                  # a variable font's weight axis (static fonts ignore it)
-                fonts = [f"{x.partition('#')[0]}#wght={float(L['weight']):g}" for x in fonts]
-            out['font'] = '|'.join(fonts)
+            out['font'] = self.resolve_fonts(L.get('font', 'Arial'), L.get('weight'), lid)
             ft_ = L.get('features') or []                     # OpenType: [tnum, lnum, smcp] or {liga: false, tnum: true}
             ft_ = [f"{'' if on else '-'}{k}" for k, on in ft_.items()] if isinstance(ft_, dict) else [str(x) for x in (ft_ if isinstance(ft_, list) else [ft_])]
             for x in ft_:
@@ -1153,6 +1545,23 @@ class Film:
             out['align'] = L.get('align', 'center')
             out['line_height'] = float(L.get('line_height', 1.2))
             out['tracking'] = float(L.get('tracking', 0))
+            if t == 'text':
+                out['max_width'] = float(L['max_width']) if L.get('max_width') else None
+                out['fit_width'] = bool(L.get('fit_width', False))
+                spans = []
+                for si, sp in enumerate(L.get('spans') or []):
+                    if not isinstance(sp, dict) or 'color' not in sp or not any(k in sp for k in ('text', 'word', 'range')):
+                        self.issue('error', f'spans[{si}]: нужен словарь с color и одним из полей text, word (номер слова с 1) или range: [от, до]', lid)
+                        continue
+                    for k in sp:
+                        if k not in ('text', 'word', 'range', 'color', 'occurrence'):
+                            self.issue('error', f'spans[{si}]: неизвестное поле «{k}»', lid, k, {'text', 'word', 'range', 'color', 'occurrence'})
+                    spans.append({'text': str(sp['text']) if 'text' in sp else None,
+                                  'word': int(sp['word']) if 'word' in sp else None,
+                                  'range': tuple(map(int, sp['range'])) if 'range' in sp else None,
+                                  'occurrence': int(sp['occurrence']) if 'occurrence' in sp else 0,
+                                  'color': color(sp['color'])})
+                out['spans'] = tuple(spans) if spans else None
             st = L.get('stroke')
             out['stroke'] = dict(width=float(st if not isinstance(st, dict) else st.get('width', 2))) if st else None
             if t == 'captions':
@@ -1184,7 +1593,9 @@ class Film:
     def stamp_in(self, out):
         extra = [v for s_ in (out.get('shadow') or []) for v in s_.values()] + [v for _, v in (out.get('filter') or [])]
         extra += [v for fx in (out.get('effects') or []) for v in fx['p'].values()] + list((out.get('params') or {}).values())
-        extra += [(out.get('stroke') or {}).get('dash_offset')] + list((out.get('repeat') or {}).values())
+        st_d = out.get('stroke') or {}
+        extra += [st_d.get('dash_offset'), st_d.get('taper_start'), st_d.get('taper_end'), st_d.get('taper_min')]
+        extra += list((out.get('repeat') or {}).values()) + list((out.get('wiggle_paths') or {}).values())
         extra += [v for it in (out.get('paths') or []) for v in it.values()]
         for v in list(out.values()) + extra:                   # formulas know when their layer began (lt)
             if isinstance(v, Prop):
@@ -1203,29 +1614,30 @@ class Film:
         link({k: v for k, v in out.items()})
         return out
 
-    ANIM_PROPS = {'x': 0.0, 'y': 0.0, 'scale': 1.0, 'opacity': 1.0, 'blur': 0.0}
+    ANIM_PROPS = {'x': 0.0, 'y': 0.0, 'scale': 1.0, 'rotation': 0.0, 'skew': 0.0, 'tracking': 0.0, 'opacity': 1.0, 'blur': 0.0}
 
     def animator(self, a, lid):
-        """a text animator (AE: an animator with a range selector): units (letters or words) come in one after another,
-        each from its own `from` state to rest. from: {y: 22, opacity: 0, blur: 9, scale: 1.1} or per property
-        {v: 22, dur: 0.33, ease: outExpo}; stagger — seconds between units; origin of a unit's scale: bottom | center"""
+        """a text animator (AE: an animator with a range selector): units (letters, words or lines) come in one after another,
+        each from its own `from` state to rest. from: {y: 22, opacity: 0, blur: 9, scale: 1.1, rotation: 4, tracking: 12, skew: -8}
+        or per property {v: 22, dur: 0.33, ease: outExpo}; clip_lines: true clips each line to its own horizontal slot."""
         where = f'{lid}.animate'
+        allowed = {'by', 'at', 'stagger', 'dur', 'ease', 'from', 'origin', 'clip_lines'}
         for k in a:
-            if k not in ('by', 'at', 'stagger', 'dur', 'ease', 'from', 'origin'):
-                self.issue('error', f'нет поля «{k}»', where, k, {'by', 'at', 'stagger', 'dur', 'ease', 'from', 'origin'})
+            if k not in allowed:
+                self.issue('error', f'нет поля «{k}»', where, k, allowed)
         by = a.get('by', 'letters')
-        if by not in ('letters', 'words'):
-            self.issue('error', 'by: letters или words', where)
+        if by not in ('letters', 'words', 'lines'):
+            self.issue('error', 'by: letters, words или lines', where)
         dur, e = float(a.get('dur', 0.33)), a.get('ease', 'outExpo')
         props = {}
         for k, v in (a.get('from') or {}).items():
             if k not in self.ANIM_PROPS:
-                self.issue('error', f'from.{k}: есть x, y, scale, opacity, blur', where, k, self.ANIM_PROPS)
+                self.issue('error', f'from.{k}: есть x, y, scale, rotation, skew, tracking, opacity, blur', where, k, self.ANIM_PROPS)
                 continue
             d = v if isinstance(v, dict) else {'v': v}
             props[k] = (float(d.get('v', 0)), float(d.get('dur', dur)), d.get('ease', e))
         return dict(by=by, at=self.time(a.get('at', 0), where), stagger=float(a.get('stagger', 1 / self.fps)), props=props,
-                    origin=a.get('origin', 'bottom'))
+                    origin=a.get('origin', 'bottom'), clip_lines=bool(a.get('clip_lines', False)))
 
     def layer_ref(self, lid, t):
         L = self._by_id.get(lid)
@@ -1326,9 +1738,12 @@ class Film:
                 L = self._by_id.get(lid)
                 if L is None:
                     self.issue('error', f'формула ссылается на слой «{lid}», которого нет в этой композиции', where, lid, set(self._by_id))
-                elif prop and prop not in ('x', 'y', 'w', 'h', 'world', 'at', 'start', 'end', 'out', 'in_') and prop not in L:
+                elif prop and prop not in LAYER_REF_PROPS and prop not in L:
                     self.issue('error', f'формула: у слоя «{lid}» нет свойства «{prop}»', where, prop,
-                               {k for k, v in L.items() if isinstance(v, Prop)} | {'x', 'y', 'world'})
+                               {k for k, v in L.items() if isinstance(v, Prop)} | LAYER_REF_PROPS)
+            for q, lid in re.findall(r'''(?<![\w.])follow\(\s*(['"])(.+?)\1''', src):
+                if lid not in self._by_id:
+                    self.issue('error', f'формула follow() ссылается на слой «{lid}», которого нет в этой композиции', where, lid, set(self._by_id))
             for q, name in re.findall(r'''var\(\s*(['"])(.+?)\1\s*\)''', src):
                 if name not in names:
                     self.issue('error', f'формула читает var("{name}"), а в film.vars такой нет', where, name, names)
@@ -1359,16 +1774,13 @@ class Film:
         out = {k: v for k, v in L.items() if k != 'cutout'}
         if L.get('type') not in ('video', 'image') or not isinstance(spec, dict) or any(k not in ('invert', 'feather') for k in spec):
             self.issue('error', 'cutout: true или {invert: true, feather: px} — у слоя video или image', lid)
-            return out, None
-        if L.get('matte') is not None:
-            self.issue('error', 'у слоя и cutout, и matte: оставьте одно', lid)
-            return out, None
+            return out, None, None
         src = mt.out_path(str(L.get('src', '')))
         if not os.path.exists(self.resolve(src)):
             self.issue('error', f'у файла нет вырезки: сначала kadr matte {L.get("src")}', lid)
-            return out, None
-        same = ('type', 'position', 'z', 'scale', 'rotation', 'anchor', 'skew', 'rotation_x', 'rotation_y', 'perspective', 'perspective_origin', 'corner_pin',
-                'parent', 'in', 'out', 'size', 'crop', 'flip', 'from', 'speed', 'loop', 'until', 'time', 'frame_blend', 'stabilize', 'seq_offset')
+            return out, None, None
+        same = ('type', 'position', 'shift', 'z', 'scale', 'rotation', 'anchor', 'skew', 'rotation_x', 'rotation_y', 'perspective', 'perspective_origin', 'corner_pin',
+                'parent', 'in', 'out', 'size', 'crop', 'flip', 'from', 'speed', 'segments', 'loop', 'until', 'time', 'frame_blend', 'stabilize', 'seq_offset')
         hidden = {k: L[k] for k in same if k in L}
         hidden.update(id=f'{lid}.cutout', src=src)
         if L.get('stabilize'):
@@ -1377,20 +1789,15 @@ class Film:
             hidden['reframe'], hidden['reframe_of'] = L['reframe'], L['src']   # …and slid with the footage's own person
         if spec.get('feather'):
             hidden['blur'] = float(spec['feather']) / 2
-        out['matte'] = {'src': hidden['id'], 'mode': 'luma_inverted' if spec.get('invert') else 'luma'}
-        return out, hidden
+        return out, hidden, {'src': hidden['id'], 'mode': 'luma_inverted' if spec.get('invert') else 'luma'}
 
     def curve_mask(self, lid, L):
-        """`mask: {d | points | shape… | paths, feather, invert, space}` → the layer with a matte, and the hidden shape
-        layer that is it (After Effects' mask path: any outline of kadr/paths.py — morphing keys, merged paths,
-        offset; `feather` px of soft edge; `space: layer` — drawn in the layer's own px and moving with it, else in
-        the frame's, like the rectangle mask)"""
+        """`mask: {d | points | shape… | paths, feather, invert, space}` → the layer without `mask`, the hidden shape
+        layer that draws it, and its matte descriptor (composes cleanly with cutout and matte)"""
         m = dict(L['mask'])
         feather, invert, space = m.pop('feather', 0), bool(m.pop('invert', False)), m.pop('space', 'frame')
         if space not in ('frame', 'layer'):
             self.issue('error', 'mask.space: frame (координаты кадра) или layer (координаты слоя, маска едет с ним)', lid)
-        if L.get('matte') is not None:
-            self.issue('error', 'у слоя и mask-кривая, и matte: оставьте одно (маску можно вычесть в самой mask через paths)', lid)
         shape = {'id': f'{lid}.mask', 'type': 'shape', 'fill': '#ffffff', 'position': [0, 0], **m}
         if feather:                                            # the blur whose soft edge is about `feather` px wide
             half = (lambda v: v / 2 if isinstance(v, (int, float)) else v)
@@ -1402,8 +1809,7 @@ class Film:
         if space == 'layer':
             shape['parent'], shape['blur_space'] = lid, 'layer'
         out = {k: v for k, v in L.items() if k != 'mask'}
-        out['matte'] = {'src': shape['id'], 'mode': 'alpha_inverted' if invert else 'alpha'}
-        return out, shape
+        return out, shape, {'src': shape['id'], 'mode': 'alpha_inverted' if invert else 'alpha'}
 
     def outline(self, S, where, lid):
         """the fields of one outline — a shape layer's own, or an item of its `paths` (kadr/paths.py): shape, size,
@@ -1439,11 +1845,7 @@ class Film:
         o['d'] = d
         if o['shape'] == 'text':                               # a text's outlines: «Create Shapes from Text»
             o['text'] = str(S.get('text', ''))
-            fonts = S.get('font', 'Arial')
-            fonts = [str(x) for x in (fonts if isinstance(fonts, list) else [fonts])]
-            if 'weight' in S:
-                fonts = [f"{x.partition('#')[0]}#wght={float(S['weight']):g}" for x in fonts]
-            o['font'] = '|'.join(fonts)
+            o['font'] = self.resolve_fonts(S.get('font', 'Arial'), S.get('weight'), lid)
             self.glyphs(o['font'], o['text'], lid)
             ft_ = S.get('features') or []
             ft_ = [f"{'' if on else '-'}{k}" for k, on in ft_.items()] if isinstance(ft_, dict) else [str(x) for x in (ft_ if isinstance(ft_, list) else [ft_])]
@@ -1453,12 +1855,6 @@ class Film:
             o['align'] = S.get('align', 'left')
             o['along'] = str(S['along']) if S.get('along') else None            # Path Text: the curve the glyphs ride
             o['along_offset'] = self.prop(S.get('along_offset', 0), f'{where}.along_offset')
-            try:
-                from .render import font_file
-                for x in fonts:
-                    font_file(x.partition('#')[0])
-            except Exception as e:
-                self.issue('error', f'{where}: шрифт: {e}', lid)
         return o
 
     def own_shader(self, got, where, lid):
@@ -1518,8 +1914,8 @@ class Film:
             hx = str(v).lstrip('#')
             return color(v) + ((int(hx[6:8], 16) / 255,) if isinstance(v, str) and len(hx) == 8 else ())   # #rrggbbaa
         kind = v.get('gradient', 'linear')
-        if kind not in ('linear', 'radial'):
-            self.issue('error', f'gradient «{kind}»: linear или radial', where)
+        if kind not in ('linear', 'radial', 'conic'):
+            self.issue('error', f'gradient «{kind}»: linear, radial или conic', where)
         def alpha(st):                                         # [pos, colour, alpha] or the colour's own #rrggbbaa
             if len(st) > 2:
                 return float(st[2])
@@ -1529,13 +1925,79 @@ class Film:
         if len(stops) < 2:
             self.issue('error', 'нужно хотя бы две точки stops: [позиция 0..1, цвет, прозрачность]', where)
         for k in v:
-            if k not in ('gradient', 'stops', 'from', 'to', 'center', 'radius', 'interpolate'):
-                self.issue('error', f'у градиента нет поля «{k}»', where, k, {'gradient', 'stops', 'from', 'to', 'center', 'radius', 'interpolate'})
-        return {'kind': kind, 'stops': stops, 'premul': self.interp_mode(v, where), **{k: (tuple(map(float, v[k])) if k != 'radius' else float(v[k])) for k in ('from', 'to', 'center', 'radius') if k in v}}
+            if k not in ('gradient', 'stops', 'from', 'to', 'center', 'radius', 'angle', 'interpolate'):
+                self.issue('error', f'у градиента нет поля «{k}»', where, k, {'gradient', 'stops', 'from', 'to', 'center', 'radius', 'angle', 'interpolate'})
+        return {'kind': kind, 'stops': stops, 'premul': self.interp_mode(v, where),
+                **{k: (tuple(map(float, v[k])) if k not in ('radius', 'angle') else float(v[k])) for k in ('from', 'to', 'center', 'radius', 'angle') if k in v}}
+
+    def _apply_group_layouts(self):
+        """auto-stack direct children of any `group` with `layout: {dir: column | row, gap, align}` around the group's pivot"""
+        from .render import content_size, anchor, text_ink_y, text_of, text_size_of
+        for G in self.layers:
+            if G['type'] != 'group' or not G.get('layout'):
+                continue
+            kids = [C for C in self.layers if C.get('parent_layer') is G and not C.get('mask_of') and 'position' not in C['raw']]
+            if not kids:
+                continue
+            lay = G['layout']
+            d_, gap, al_ = lay['dir'], lay['gap'], lay['align']
+            gx, gy = G['pivot'].at(G['in'])
+            metrics = []
+            for C in kids:
+                if C['type'] == 'text' and d_ == 'column' and al_ in ('left', 'right', 'center') and 'align' not in C['raw']:
+                    C['align'] = al_
+                tc = max(G['in'], C['in'])
+                bw, bh = content_size(self, C, tc)
+                sc = C['scale'].at(tc) if isinstance(C.get('scale'), Prop) else 1.0
+                sx, sy = (abs(sc[0]), abs(sc[1])) if isinstance(sc, tuple) else (abs(sc), abs(sc))
+                if C['type'] == 'shape':
+                    from .render import shape_path, shape_anchor
+                    sb = shape_path(C, tc).computeTightBounds()
+                    ax_px, ay_px = shape_anchor(C, tc)
+                    # visual bounds relative to C's position: [(sb.left - ax)*sx .. (sb.right - ax)*sx]
+                    x_lo, x_hi = (sb.left() - ax_px) * sx, (sb.right() - ax_px) * sx
+                    y_lo, y_hi = (sb.top() - ay_px) * sy, (sb.bottom() - ay_px) * sy
+                else:
+                    ax, ay = anchor(C, (bw, bh), tc)
+                    iy = (0.0, 1.0)
+                    if C['type'] == 'text':
+                        txt = text_of(C, tc)
+                        iy = text_ink_y(C['font'], text_size_of(C, txt), txt, C['align'], C['line_height'], C.get('tracking', 0.0), C.get('features', '')) or (0.0, 1.0)
+                    x_lo, x_hi = -bw * ax * sx, bw * (1.0 - ax) * sx
+                    y_lo, y_hi = (iy[0] - ay) * bh * sy, (iy[1] - ay) * bh * sy
+                metrics.append((C, x_lo, x_hi, y_lo, y_hi, max(0.0, x_hi - x_lo), max(0.0, y_hi - y_lo)))
+            if d_ == 'column':
+                total = sum(m[6] for m in metrics) + gap * (len(metrics) - 1)
+                cur = gy - total * 0.5
+                max_w = max((m[5] for m in metrics), default=0.0)
+                for C, x_lo, x_hi, y_lo, y_hi, vw, vh in metrics:
+                    py = cur - y_lo
+                    if al_ == 'left':
+                        px = (gx - max_w * 0.5) - x_lo
+                    elif al_ == 'right':
+                        px = (gx + max_w * 0.5) - x_hi
+                    else:
+                        px = gx - 0.5 * (x_lo + x_hi)
+                    C['position'] = Prop(value=(float(px), float(py)))
+                    cur += vh + gap
+            else:
+                total = sum(m[5] for m in metrics) + gap * (len(metrics) - 1)
+                cur = gx - total * 0.5
+                max_h = max((m[6] for m in metrics), default=0.0)
+                for C, x_lo, x_hi, y_lo, y_hi, vw, vh in metrics:
+                    px = cur - x_lo
+                    if al_ == 'top':
+                        py = (gy - max_h * 0.5) - y_lo
+                    elif al_ == 'bottom':
+                        py = (gy + max_h * 0.5) - y_hi
+                    else:
+                        py = gy - 0.5 * (y_lo + y_hi)
+                    C['position'] = Prop(value=(float(px), float(py)))
+                    cur += vw + gap
 
     def key_times(self, layer):
         ts = set()
-        for k in ('position', 'scale', 'z', 'zoom'):
+        for k in ('position', 'shift', 'scale', 'z', 'zoom'):
             p = layer.get(k)
             if isinstance(p, Prop):
                 ts.update(p.times())

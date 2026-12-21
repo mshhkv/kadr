@@ -126,11 +126,18 @@ def missing_glyphs(fontname, text):
 
 @functools.lru_cache(1024)
 def text_units(font, size, text, align, line_height, tracking, features, by):
-    """a text animator's units — (char indices, x0, x1, baseline y): letters, or words — and the font's descent; they
-    depend only on the layout, so they are found once, not every frame"""
+    """a text animator's units — (char indices, x0, x1, baseline y): letters, words or lines — and the font's descent;
+    they depend only on the layout, so they are found once, not every frame"""
     glyphs, _ = text_layout(font, size, text, align, line_height, tracking, features)
     f0 = face(str(font).split('|')[0])
     desc = -f0.descender / f0.units_per_EM * size
+
+    def _adv_end(g, x):
+        gf, gi = glyph_face(font, g)
+        gf.set_char_size(int(round(size * 64)))
+        gf.load_glyph(gi, FT_FLAGS)
+        return x + gf.glyph.linearHoriAdvance / 65536
+
     units = []
     if by == 'letters':
         for j, (g, x, y, ci) in enumerate(glyphs):
@@ -138,11 +145,21 @@ def text_units(font, size, text, align, line_height, tracking, features, by):
                 continue
             nx = next((x2 for _, x2, y2, _ in glyphs[j + 1:] if abs(y2 - y) < 1e-6), None)
             if nx is None:
-                gf, gi = glyph_face(font, g)
-                gf.set_char_size(int(round(size * 64)))
-                gf.load_glyph(gi, FT_FLAGS)
-                nx = x + gf.glyph.linearHoriAdvance / 65536
+                nx = _adv_end(g, x)
             units.append((frozenset({ci}), x, nx, y))
+    elif by == 'lines':
+        cur = None
+        for g, x, y, ci in glyphs:
+            if text[ci].isspace():
+                continue
+            if cur is None or abs(cur[3] - y) > 1e-4:
+                cur = [set(), x, _adv_end(g, x), y]
+                units.append(cur)
+            else:
+                cur[1] = min(cur[1], x)
+                cur[2] = max(cur[2], _adv_end(g, x))
+            cur[0].add(ci)
+        units = [(frozenset(u[0]), u[1], u[2], u[3]) for u in units]
     else:
         cur = None
         for g, x, y, ci in glyphs:
@@ -150,10 +167,10 @@ def text_units(font, size, text, align, line_height, tracking, features, by):
                 cur = None
                 continue
             if cur is None or abs(cur[3] - y) > 1e-6:
-                cur = [set(), x, x, y]
+                cur = [set(), x, _adv_end(g, x), y]
                 units.append(cur)
             cur[0].add(ci)
-            cur[2] = x + size * 0.6
+            cur[2] = max(cur[2], _adv_end(g, x))
         units = [(frozenset(u[0]), u[1], u[2], u[3]) for u in units]
     return desc, tuple(units)
 
@@ -379,7 +396,7 @@ def comp_time(L, t):
 def video_frame(L, t):
     """the footage frame (h, w, 3) uint8 a video layer shows at t; frame_blend: the mix of the two source frames
     around that moment (a slow motion that does not step)"""
-    r, st = reader(L['src']), video_time(L, t)
+    r, st = reader(L['src'], L.get('tonemap', 'auto')), video_time(L, t)
     if L.get('stab') is not None:                              # the camera's shake taken out: each source frame by its own number
         from . import track
         n = min(r.last, max(0, int(math.floor(st * r.fps + 1e-4))))
@@ -402,8 +419,35 @@ def video_frame(L, t):
     return np.round(a.astype(np.float32) * (1 - w) + b.astype(np.float32) * w).astype(np.uint8)
 
 
+def segment_cut_times(L):
+    """Film times (seconds) of internal segment joins on a `video` layer with `segments:`"""
+    segs = L.get('segments')
+    if not segs or len(segs) < 2:
+        return ()
+    spd = max(1e-6, L.get('speed', 1.0))
+    t_cur = L['in']
+    cuts = []
+    for s0, s1 in segs[:-1]:
+        t_cur += (s1 - s0) / spd
+        if L['in'] < t_cur < L['out']:
+            cuts.append(t_cur)
+    return tuple(cuts)
+
+
 def video_time(L, t):
-    st = L['remap'].at(t) if L.get('remap') is not None else L['from'] + (t - L['in']) * L['speed']
+    if L.get('remap') is not None:
+        st = L['remap'].at(t)
+    elif L.get('segments'):
+        dt = max(0.0, (t - L['in']) * L['speed'])
+        st = L['segments'][-1][1]
+        for s0, s1 in L['segments']:
+            span = s1 - s0
+            if dt < span:
+                st = s0 + dt
+                break
+            dt -= span
+    else:
+        st = L['from'] + (t - L['in']) * L['speed']
     if L['loop']:
         st = st % probe(L['src'])['duration']
     if L.get('until') is not None:                             # the take is cut here: hold this frame
@@ -412,12 +456,232 @@ def video_time(L, t):
 
 
 # ---------------- geometry ----------------
+def _pre_cam_world_xy(film, L, t):
+    """(x, y) of layer L's pivot in world/frame px BEFORE camera projection (safe for camera.target without recursion)"""
+    if L.get('parent_layer') is not None or generic(L):
+        M = world_mat(film, L, t)
+        if M is not None:
+            ax, ay = pivot_px(film, L, t)
+            h = M @ np.array([ax, ay, 1.0])
+            if abs(h[2]) > 1e-6:
+                return float(h[0] / h[2]), float(h[1] / h[2])
+    px, py = L['position'].at(t)[:2]
+    if L.get('shift') is not None:
+        dx_, dy_ = L['shift'].at(t)
+        px, py = px + dx_, py + dy_
+    return float(px), float(py)
+
+
+def camera_target_at(film, t):
+    """(tx, ty, tz_or_None) of camera.target at time t, or None"""
+    c = film.camera
+    if c is None:
+        return None
+    if c.get('target_layer'):
+        T = film._by_id.get(c['target_layer'])
+        if T is not None:
+            tx, ty = _pre_cam_world_xy(film, T, t)
+            return tx, ty, effective_z(T, t)
+    if c.get('target') is not None:
+        tv = c['target'].at(t)
+        if isinstance(tv, (list, tuple)) and len(tv) >= 2:
+            return float(tv[0]), float(tv[1]), (float(tv[2]) if len(tv) >= 3 else None)
+    return None
+
+
 def camera_at(film, t):
     c = film.camera
     if c is None:
         return None
     x, y, z = c['position'].at(t)
+    tg = camera_target_at(film, t)
+    if tg is not None:
+        x, y = x + tg[0], y + tg[1]
     return x, y, z, c['zoom'].at(t)
+
+
+def layer_velocity(film, L, t):
+    """(vx, vy, vz, speed) in px/sec at time t. Reads ONLY translational properties (position, shift, parent, z) —
+    never L's own rotation, scale, blur or effects — so formulas like `rotation: '=layer(\"card\").vx * 0.01'` never loop."""
+    dt = 0.5 / max(film.fps, 1.0)
+    if L['type'] == 'camera':
+        t0, t1 = max(0.0, t - dt), min(max(film.duration, dt * 2), t + dt)
+        if t1 - t0 < 1e-5:
+            t0, t1 = t - dt, t + dt
+        x0, y0, z0, _ = camera_at(film, t0)
+        x1, y1, z1, _ = camera_at(film, t1)
+        inv = 1.0 / (t1 - t0)
+        vx, vy, vz = (x1 - x0) * inv, (y1 - y0) * inv, (z1 - z0) * inv
+        return vx, vy, vz, math.sqrt(vx * vx + vy * vy + vz * vz)
+
+    t0 = max(L['in'], t - dt)
+    t1 = min(L['out'], t + dt)
+    if t1 - t0 < 1e-5:
+        t0, t1 = t - dt, t + dt
+
+    def pos3(tau):
+        px, py = L['position'].at(tau)[:2]
+        if L.get('shift') is not None:
+            dx_, dy_ = L['shift'].at(tau)
+            px, py = px + dx_, py + dy_
+        par = L.get('parent_layer')
+        if par is not None:
+            Mp = world_mat(film, par, tau)
+            if Mp is not None:
+                h = Mp @ np.array([px, py, 1.0])
+                if abs(h[2]) > 1e-6:
+                    px, py = float(h[0] / h[2]), float(h[1] / h[2])
+        zv = effective_z(L, tau)
+        return float(px), float(py), float(zv if zv is not None else 0.0)
+
+    x0, y0, z0 = pos3(t0)
+    x1, y1, z1 = pos3(t1)
+    inv = 1.0 / (t1 - t0)
+    vx, vy, vz = (x1 - x0) * inv, (y1 - y0) * inv, (z1 - z0) * inv
+    return vx, vy, vz, math.sqrt(vx * vx + vy * vy + vz * vz)
+
+
+def shape_path_point(film, L, t, u):
+    """After Effects' Trace Path (`path_pos`, `path_angle`): returns (screen_x, screen_y, tangent_deg) at progress u (0..1)
+    along a `type: shape` layer's outline (respects shape_anchor, scale, rotation, parent, group.layout, shift, 3D & camera)."""
+    import skia
+    if L['type'] != 'shape':
+        raise ValueError(f'path_pos / path_angle работает только у слоя type: shape (а «{L["id"]}» — {L["type"]})')
+    t_eval = min(max(t, L['in']), max(L['in'], L['out'] - 1e-4)) if not (L['in'] <= t < L['out']) else t
+    path = shape_path(L, t_eval)
+    m = skia.PathMeasure(path, False)
+    lens = []
+    tot = 0.0
+    while True:
+        ln = m.getLength()
+        lens.append(ln)
+        if ln > 1e-5:
+            tot += ln
+        if not m.nextContour():
+            break
+    lx, ly, tx, ty = 0.0, 0.0, 1.0, 0.0
+    if tot > 1e-5:
+        target_d = min(tot, max(0.0, float(u) * tot))
+        m = skia.PathMeasure(path, False)
+        cur = 0.0
+        for ln in lens:
+            if ln > 1e-5 and (target_d <= cur + ln + 1e-6):
+                pos, tan = m.getPosTan(float(min(ln, max(0.0, target_d - cur))))
+                if pos is not None:
+                    lx, ly = float(pos.x()), float(pos.y())
+                if tan is not None:
+                    tx, ty = float(tan.x()), float(tan.y())
+                break
+            if ln > 1e-5:
+                cur += ln
+            if not m.nextContour():
+                break
+
+    p = place(film, L, t_eval)
+    if p is None:
+        px, py = _pre_cam_world_xy(film, L, t_eval)
+        return px, py, 0.0
+    if p.mat is not None:
+        v0 = p.mat @ np.array([lx, ly, 1.0])
+        v1 = p.mat @ np.array([lx + tx, ly + ty, 1.0])
+        if abs(v0[2]) > 1e-6 and abs(v1[2]) > 1e-6:
+            sx0, sy0 = float(v0[0] / v0[2]), float(v0[1] / v0[2])
+            sx1, sy1 = float(v1[0] / v1[2]), float(v1[1] / v1[2])
+            return sx0, sy0, math.degrees(math.atan2(sy1 - sy0, sx1 - sx0))
+    cx, cy, s, _ = p
+    ax, ay = shape_anchor(L, t_eval)
+    rot = math.radians(p.rot if p.rot is not None else (L['rotation'].at(t_eval) if L.get('rotation') else 0.0))
+    co, si = math.cos(rot), math.sin(rot)
+    dx, dy = lx - ax, ly - ay
+    sx0 = cx + s * (dx * co - dy * si)
+    sy0 = cy + s * (dx * si + dy * co)
+    stx = tx * co - ty * si
+    sty = tx * si + ty * co
+    return float(sx0), float(sy0), math.degrees(math.atan2(sty, stx))
+
+
+def text_word_box(film, L, t, query, occurrence=1):
+    """Exact ink bounding box (x0, y0, x1, y1) in frame px of a word or phrase inside a `type: text` layer
+    (respects max_width wrapping, fit_width, align, scale, rotation, parent, group.layout, shift, 3D & camera)."""
+    if L['type'] != 'text':
+        raise ValueError(f'word_box / word_x работает только у слоя type: text (а «{L["id"]}» — {L["type"]})')
+    txt = text_of(L, t)
+    if not txt or not txt.strip():
+        px, py = _pre_cam_world_xy(film, L, t)
+        return (px, py, px, py)
+    sz = text_size_of(L, txt)
+    c0, c1 = None, None
+    if isinstance(query, (int, float)) and not isinstance(query, bool):
+        words = [(m.start(), m.end()) for m in re.finditer(r'\S+', txt)]
+        q_i = int(query)
+        idx = q_i - 1 if q_i > 0 else len(words) + q_i
+        if not (0 <= idx < len(words)):
+            raise ValueError(f'в слое «{L["id"]}» {len(words)} слов, а запрошено слово #{q_i}')
+        a, b = words[idx]
+        PUNCT = '.,!?;:«»"\'()[]{}'
+        while a < b and txt[a] in PUNCT:
+            a += 1
+        while b > a and txt[b - 1] in PUNCT:
+            b -= 1
+        c0, c1 = (words[idx] if a >= b else (a, b))
+    else:
+        needle = str(query).strip()
+        if not needle:
+            raise ValueError(f'в слое «{L["id"]}» запрошено пустое слово')
+        pat = re.compile(r'\s+'.join(re.escape(part) for part in needle.split()), re.IGNORECASE)
+        occ = max(1, int(occurrence))
+        for found, m in enumerate(pat.finditer(txt), 1):
+            if found == occ:
+                c0, c1 = m.start(), m.end()
+                break
+        if c0 is None:
+            raise ValueError(f'в тексте слоя «{L["id"]}» нет слова «{needle}» (вхождение #{occ})')
+
+    glyphs, (bw, bh) = text_layout(L['font'], sz, txt, L['align'], L['line_height'], L.get('tracking', 0.0), L.get('features', ''))
+    lx0, ly0, lx1, ly1 = None, None, None, None
+    for g, gx, gy, ci in glyphs:
+        if c0 <= ci < c1 and not txt[ci].isspace():
+            f, gi = glyph_face(L['font'], g)
+            f.set_char_size(int(round(sz * 64)))
+            f.load_glyph(gi, FT_FLAGS)
+            m = f.glyph.metrics
+            gl_l = gx + m.horiBearingX / 64.0
+            gl_r = gx + (m.horiBearingX + m.width) / 64.0 if m.width > 0 else gx + f.glyph.linearHoriAdvance / 65536.0
+            gl_t = gy - m.horiBearingY / 64.0
+            gl_b = gl_t + (m.height / 64.0 if m.height > 0 else sz * 0.7)
+            lx0 = gl_l if lx0 is None else min(lx0, gl_l)
+            lx1 = gl_r if lx1 is None else max(lx1, gl_r)
+            ly0 = gl_t if ly0 is None else min(ly0, gl_t)
+            ly1 = gl_b if ly1 is None else max(ly1, gl_b)
+    if lx0 is None:
+        lx0, ly0, lx1, ly1 = 0.0, 0.0, bw, bh
+
+    # Map from layout space (0..bw, 0..bh) to frame px (clamped inside layer lifetime if asked before/after)
+    t_eval = min(max(t, L['in']), max(L['in'], L['out'] - 1e-4)) if not (L['in'] <= t < L['out']) else t
+    p = place(film, L, t_eval)
+    if p is None:
+        px, py = _pre_cam_world_xy(film, L, t_eval)
+        return (px, py, px, py)
+    if p.mat is not None:
+        pts = []
+        for x in (lx0, lx1):
+            for y in (ly0, ly1):
+                v = p.mat @ np.array([x, y, 1.0])
+                if abs(v[2]) > 1e-6:
+                    pts.append((float(v[0] / v[2]), float(v[1] / v[2])))
+        if pts:
+            return (min(q[0] for q in pts), min(q[1] for q in pts), max(q[0] for q in pts), max(q[1] for q in pts))
+    cx, cy, s, _ = p
+    ax, ay = anchor(L, (bw, bh), t_eval)
+    ox, oy = -bw * ax, -bh * ay
+    rot = math.radians(p.rot if p.rot is not None else (L['rotation'].at(t_eval) if L.get('rotation') else 0.0))
+    co, si = math.cos(rot), math.sin(rot)
+    pts = []
+    for x in (lx0, lx1):
+        for y in (ly0, ly1):
+            dx, dy = ox + x, oy + y
+            pts.append((cx + s * (dx * co - dy * si), cy + s * (dx * si + dy * co)))
+    return (min(q[0] for q in pts), min(q[1] for q in pts), max(q[0] for q in pts), max(q[1] for q in pts))
 
 
 def phrase_at(L, t):
@@ -427,12 +691,134 @@ def phrase_at(L, t):
     return None
 
 
+SHORT_WORDS = frozenset({
+    'в', 'во', 'к', 'ко', 'с', 'со', 'у', 'о', 'об', 'от', 'из', 'за', 'на', 'не', 'ни', 'но', 'по', 'до', 'да', 'и', 'а', 'я',
+    'a', 'i', 'to', 'in', 'of', 'on', 'at', 'by', 'or', 'no', 'an', 'as', 'is',
+})
+
+
+@functools.lru_cache(2048)
+def wrap_text(fontname, size, text, max_width, tracking=0.0, features=''):
+    """wrap `text` to `max_width` layer px using shaped HarfBuzz advances, keeping 1-2 letter prepositions/conjunctions
+    attached to the word that follows so lines never end with hanging «в», «на», «и», «не»"""
+    if not max_width or max_width <= 0 or not text:
+        return text
+    out_lines = []
+    for raw_line in text.split('\n'):
+        words = raw_line.split(' ')
+        if len(words) <= 1:
+            out_lines.append(raw_line)
+            continue
+        # glue short prepositions to the next non-empty word into indivisible tokens
+        tokens = []
+        buf = ''
+        for w in words:
+            if not w:
+                continue
+            clean = w.strip('«»"\'([{').lower()
+            if buf:
+                buf = buf + ' ' + w
+                if clean not in SHORT_WORDS:
+                    tokens.append(buf)
+                    buf = ''
+            elif clean in SHORT_WORDS:
+                buf = w
+            else:
+                tokens.append(w)
+        if buf:
+            if tokens:
+                tokens[-1] = tokens[-1] + ' ' + buf
+            else:
+                tokens.append(buf)
+        if not tokens:
+            out_lines.append('')
+            continue
+        cur = tokens[0]
+        for tok in tokens[1:]:
+            cand = cur + ' ' + tok
+            w_px = text_layout(fontname, size, cand, 'left', 1.2, tracking, features)[1][0]
+            if w_px <= max_width:
+                cur = cand
+            else:
+                out_lines.append(cur)
+                cur = tok
+        out_lines.append(cur)
+    return '\n'.join(out_lines)
+
+
 def text_of(L, t):
-    """the layer's text at t: fixed, or a formula's value (a number shows without «.0» when it is whole)"""
+    """the layer's text at t: fixed, or a formula's value (a number shows without «.0» when it is whole), wrapped if max_width is set"""
     if L.get('text_expr') is None:
-        return L['text']
-    v = L['text_expr'].at(t)
-    return str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+        raw = L['text']
+    else:
+        v = L['text_expr'].at(t)
+        raw = str(int(v)) if isinstance(v, float) and v.is_integer() else str(v)
+    if L.get('max_width'):
+        return wrap_text(L['font'], L['size'], raw, L['max_width'], L.get('tracking', 0.0), L.get('features', ''))
+    return raw
+
+
+def text_size_of(L, txt=None):
+    """effective font size of text layer `L` (scaled down cleanly when `fit_width: true` and a wrapped line still exceeds `max_width`)"""
+    sz = L['size']
+    if L.get('fit_width') and L.get('max_width') and L['max_width'] > 0:
+        if txt is None:
+            txt = wrap_text(L['font'], sz, L['text'], L['max_width'], L.get('tracking', 0.0), L.get('features', ''))
+        if txt:
+            w = text_layout(L['font'], sz, txt, L['align'], L['line_height'], L.get('tracking', 0.0), L.get('features', ''))[1][0]
+            if w > L['max_width']:
+                return sz * (L['max_width'] / w)
+    return sz
+
+
+def span_colors(L, text):
+    """per-character colour function and cache key for Rich-Text `spans` on a text layer"""
+    base = L['color']
+    spans = L.get('spans')
+    if not spans or not text:
+        return (lambda ci: base), None
+    cmap = {}
+    low = text.lower()
+    word_spans = [(m.start(), m.end()) for m in re.finditer(r'\S+', text)]
+    for sp in spans:
+        col = sp['color']
+        if sp.get('range') is not None:
+            a, b = sp['range']
+            for ci in range(max(0, a), min(len(text), b)):
+                cmap[ci] = col
+        elif sp.get('word') is not None:
+            idx = sp['word'] - 1 if sp['word'] > 0 else len(word_spans) + sp['word']
+            if 0 <= idx < len(word_spans):
+                a, b = word_spans[idx]
+                for ci in range(a, b):
+                    cmap[ci] = col
+        elif sp.get('text'):
+            needle = sp['text'].strip()
+            if not needle:
+                continue
+            pat = re.compile(r'\s+'.join(re.escape(part) for part in needle.split()), re.IGNORECASE)
+            occ = sp.get('occurrence', 0)
+            for found, m in enumerate(pat.finditer(text), 1):
+                if occ == 0 or found == occ:
+                    for ci in range(m.start(), m.end()):
+                        if not text[ci].isspace():
+                            cmap[ci] = col
+                    if occ > 0:
+                        break
+    if not cmap:
+        return (lambda ci: base), None
+    key = tuple(sorted(cmap.items()))
+    return (lambda ci, _m=cmap, _b=base: _m.get(ci, _b)), key
+
+
+def effective_z(L, t=0.0):
+    """the layer's 2.5D depth `z` at `t`, or inherited from its nearest ancestor group with `z`"""
+    q = L
+    while q is not None:
+        if q.get('z') is not None:
+            return q['z'].at(t)
+        q = q.get('parent_layer')
+    return None
 
 
 PLANES = ('particles', 'emitter', 'plexus', 'scene3d', 'spectrum', 'wave', 'svg', 'chart', 'puppet')                # drawn in their own plane (`size`), then placed like a picture
@@ -444,12 +830,13 @@ def content_size(film, L, t=0.0):
     if ty == 'solid' or 'plugin' in L:
         return L['size'].at(t)
     if ty == 'text':
-        return text_layout(L['font'], L['size'], text_of(L, t), L['align'], L['line_height'], L['tracking'], L.get('features', ''))[1]
+        txt = text_of(L, t)
+        return text_layout(L['font'], text_size_of(L, txt), txt, L['align'], L['line_height'], L['tracking'], L.get('features', ''))[1]
     if ty == 'gradient' and L.get('box') is not None:     # a gradient in its own box
         return L['box'].at(t)
     if ty in PLANES:
         return L['psize']
-    if ty in ('gradient', 'noise', 'dust'):
+    if ty in ('gradient', 'noise', 'dust', 'adjustment'):
         return float(film.W), float(film.H)
     if ty == 'comp':
         return float(L['film'].W), float(L['film'].H)
@@ -467,9 +854,10 @@ def content_size(film, L, t=0.0):
         if fit in ('cover', 'contain', 'height', 'width'):
             k = {'cover': max(film.W / iw, film.H / ih), 'contain': min(film.W / iw, film.H / ih),
                  'height': film.H / ih, 'width': film.W / iw}[fit]
-            if L['z'] is not None and film.camera is not None:   # 3D: fit the frame at the layer's depth as seen at the start
+            z0 = effective_z(L, 0.0)
+            if z0 is not None and film.camera is not None:       # 3D: fit the frame at the layer's depth as seen at the start
                 _, _, cz, zoom = camera_at(film, 0.0)
-                k *= (L['z'].at(0.0) - cz) / zoom
+                k *= (z0 - cz) / zoom
             return iw * k, ih * k
         return tuple(map(float, fit))
     return 0.0, 0.0
@@ -497,7 +885,7 @@ def corners(film, L, t):
     rot = p.rot if p.rot is not None else (L['rotation'].at(t) if L.get('rotation') else 0.0)
     th = math.radians(rot)
     if L['type'] == 'shape':
-        ax, ay = L['anchor']
+        ax, ay = shape_anchor(L, t)
     else:
         fx, fy = anchor(L, (box[2], box[3]), t)
         ax, ay = fx * box[2], fy * box[3]
@@ -522,10 +910,18 @@ def generic(L):
     return isinstance(sc.value, tuple) or any(isinstance(k[1], tuple) for k in (sc.keys or [])) or sc.expr is not None
 
 
+def shape_anchor(L, t=0.0):
+    if L.get('anchor_center'):
+        w, h = L['size'].at(t)
+        return float(w) * 0.5, float(h) * 0.5
+    an = L['anchor']
+    return an.at(t) if isinstance(an, Prop) else an
+
+
 def pivot_px(film, L, t):
     """the content point that sits at the layer position (AE anchor point), content px"""
     if L['type'] == 'shape':
-        return L['anchor']
+        return shape_anchor(L, t)
     if L.get('pivot') is not None:
         return L['pivot'].at(t)
     w, h = content_size(film, L, t)
@@ -541,6 +937,9 @@ def local_mat(film, L, t):
         w, h = content_size(film, L, t)
         return homography(((0, 0), (w, 0), (0, h), (w, h)), np.asarray(L['corner_pin'].at(t), float).reshape(4, 2))
     px, py = L['position'].at(t)
+    if L.get('shift') is not None:
+        dx_, dy_ = L['shift'].at(t)
+        px, py = px + dx_, py + dy_
     sc = L['scale'].at(t)
     sx, sy = sc if isinstance(sc, tuple) else (sc, sc)
     th = math.radians(L['rotation'].at(t)) if L.get('rotation') else 0.0
@@ -596,7 +995,7 @@ def world_mat(film, L, t):
 def collapsing(L):
     """a group that is drawn as one picture: its children are gathered into a frame-sized layer first, then the group's
     blur, filter, effects, shadow, matte, blend and opacity apply to that picture as a whole (a CSS div with a filter)"""
-    return L['type'] == 'group' and bool(L.get('blur') or L.get('filter') or L.get('effects') or L.get('matte') or L.get('shadow') or
+    return L['type'] == 'group' and bool(L.get('blur') or L.get('filter') or L.get('effects') or L.get('matte') or L.get('mattes') or L.get('shadow') or
                                          L.get('blend', 'normal') != 'normal' or L['raw'].get('isolate'))
 
 
@@ -633,15 +1032,52 @@ def facing(M):
     return M[0, 0] * M[1, 1] - M[0, 1] * M[1, 0] > 0
 
 
+def camera_dof(film, L, p, t):
+    """2.5D camera depth-of-field blur radius (frame px at scale 1) when camera defines `focus` (or 3D `target`) and `aperture` > 0"""
+    cam = film.camera
+    zv = effective_z(L, t)
+    if zv is None or cam is None:
+        return 0.0
+    ap = cam['aperture'].at(t)
+    if ap <= 0:
+        return 0.0
+    foc_z = cam['focus'].at(t) if cam.get('focus') is not None else None
+    if foc_z is None:
+        tg = camera_target_at(film, t)
+        foc_z = tg[2] if tg is not None else None
+    if foc_z is None:
+        return 0.0
+    _, _, cz, _ = camera_at(film, t)
+    d = max(1.0, p[3] if len(p) > 3 and p[3] > 0 else zv - cz)
+    fd = max(1.0, foc_z - cz)
+    return min(cam.get('max_blur', 48.0), float(ap) * abs(d - fd) / d)
+
+
 @memo
 def place(film, L, t):
     """(cx, cy, s, depth) of the layer position in frame px at scale 1, or None if not visible at t"""
     if not (L['in'] <= t < L['out']):
         return None
-    if generic(L) and not (L['z'] is not None and film.camera is not None):
+    if L['type'] == 'captions' and phrase_at(L, t) is None:
+        return None
+    zv = effective_z(L, t) if film.camera is not None else None
+    d_cam, C_cam, k_cam, cam_xy = 0.0, None, 1.0, (0.0, 0.0)
+    if zv is not None:
+        cam_x, cam_y, cam_z, zoom = camera_at(film, t)
+        d_cam = zv - cam_z
+        if d_cam <= 1:
+            return None                                       # behind the camera
+        k_cam = zoom / d_cam
+        cam_xy = (cam_x, cam_y)
+        C_cam = np.array([[k_cam, 0.0, film.W / 2 - k_cam * cam_x],
+                          [0.0, k_cam, film.H / 2 - k_cam * cam_y],
+                          [0.0, 0.0, 1.0]])
+    if generic(L):
         M = world_mat(film, L, t)
         if M is None:
             return None
+        if C_cam is not None:
+            M = C_cam @ M
         ax, ay = pivot_px(film, L, t)
         h = M @ np.array([ax, ay, 1.0])
         if h[2] <= 1e-6:
@@ -653,23 +1089,19 @@ def place(film, L, t):
         if L['type'] != 'group' and L.get('backface') == 'hidden' and np.linalg.det(M) <= 0:
             return None
         affine = abs(M[2, 0]) < 1e-12 and abs(M[2, 1]) < 1e-12
-        p = Place((cx, cy, math.sqrt(abs(det)) / (h[2] if affine else 1.0), 0.0))
+        p = Place((cx, cy, math.sqrt(abs(det)) / (h[2] if affine else 1.0), d_cam))
         if affine and abs(a - d) < 1e-9 and abs(b + c) < 1e-9 and det > 0 and not L.get('tile'):
             p.rot = math.degrees(math.atan2(c, a))            # still just moved, scaled evenly and turned
         else:
             p.mat = M
         return p
-    if L['type'] == 'captions' and phrase_at(L, t) is None:
-        return None
     sc = L['scale'].at(t)
     px, py = L['position'].at(t)
-    if L['z'] is not None and film.camera is not None:
-        cx, cy, cz, zoom = camera_at(film, t)
-        d = L['z'].at(t) - cz
-        if d <= 1:
-            return None                                       # behind the camera
-        k = zoom / d
-        return Place((film.W / 2 + k * (px - cx), film.H / 2 + k * (py - cy), k * sc, d))
+    if L.get('shift') is not None:
+        dx_, dy_ = L['shift'].at(t)
+        px, py = px + dx_, py + dy_
+    if zv is not None:
+        return Place((film.W / 2 + k_cam * (px - cam_xy[0]), film.H / 2 + k_cam * (py - cam_xy[1]), k_cam * sc, d_cam))
     if L.get('reframe') is not None:                           # slid so that the person stands in the middle (kadr/reframe.py)
         from . import reframe
         px, py = reframe.shift(film, L, t, px, py, sc, sc)
@@ -708,7 +1140,7 @@ def bbox(film, L, t):
         return min(v[0] for v in q), min(v[1] for v in q), max(v[0] for v in q), max(v[1] for v in q)
     if L['type'] == 'shape':                                   # shapes live in their own coordinates around `anchor`
         b = shape_path(L, t).computeTightBounds()
-        ax, ay = L['anchor']
+        ax, ay = shape_anchor(L, t)
         rot = math.radians(p.rot if p.rot is not None else (L['rotation'].at(t) if L.get('rotation') else 0.0))
         pts = [(cx + s * ((x - ax) * math.cos(rot) - (y - ay) * math.sin(rot)), cy + s * ((x - ax) * math.sin(rot) + (y - ay) * math.cos(rot)))
                for x in (b.left(), b.right()) for y in (b.top(), b.bottom())]
@@ -786,6 +1218,10 @@ def gradient_field(L, xs, ys, W, H, t):
         dx, dy = math.sin(a), -math.cos(a)
         half = 0.5 * (abs(dx) * W + abs(dy) * H)
         u = ((xs - 0.5) * W * dx + (ys - 0.5) * H * dy) / (2 * half) + 0.5
+    elif L['kind'] == 'conic':
+        gx, gy = L['center'].at(t)
+        ang = (np.degrees(np.arctan2((xs - gx) * W, -(ys - gy) * H)) - L['angle']) % 360.0
+        u = (ang / 360.0).astype(np.float32)
     else:
         (gx, gy), (rx, ry) = L['center'].at(t), L['radius']
         u = np.sqrt(((xs - gx) / rx) ** 2 + ((ys - gy) / ry) ** 2)
@@ -948,6 +1384,14 @@ def _gauss_direct(a, sigma, dx, dy):
 
 
 # ---------------- renderer ----------------
+
+def skia_buf(w, h):
+    """a Skia surface drawing into a zeroed numpy RGBA8 premultiplied buffer: the pixels a cleared surface read back with
+    toarray gives, without the clear pass and the copy out (~7× cheaper for a large canvas: 23 → 3 ms for 2500×4000)"""
+    import skia
+    buf = np.zeros((int(h), int(w), 4), np.uint8)
+    return skia.Surface(buf, colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType), buf
+
 class Renderer:
     """k: resolution multiplier (8 = supersampled reference); view: (x, y, w, h) window of the frame to render, in frame px.
     Every layer is first drawn into its own raster (X0, Y0, colour, alpha); one compositor then applies its blur, drop
@@ -966,7 +1410,7 @@ class Renderer:
         self._held, self._echoing, self._dim = set(), set(), 1.0   # layers on stepped time / drawing their echoes; an echo's faintness
         self._flat_fx = set()                              # layers whose layer-space effects the flat drawing applied
         self._ids = {L['id']: L for L in film.layers}
-        stencils = {L['matte']['src'] for L in film.layers if L.get('matte')}
+        stencils = {m['src'] for L in film.layers for m in (L.get('mattes') or ([L['matte']] if L.get('matte') else []))}
 
         def shown(L):                                          # `visible: false` hides a layer and what is parented to it
             while L is not None:
@@ -990,7 +1434,7 @@ class Renderer:
             p = place(self.f, L, t)
             if p is None:
                 continue
-            if L['z'] is not None and self.f.camera is not None:
+            if effective_z(L, t) is not None and self.f.camera is not None:
                 run.append((p[3], L, p))
             else:
                 out += [(L, q) for _, L, q in sorted(run, key=lambda r: -r[0])]
@@ -1001,9 +1445,9 @@ class Renderer:
 
     def static(self, L, t):
         """a layer that looks the same on every frame it is on: nothing animated, no fade/wipe in progress, not footage"""
-        if L['type'] in ('video', 'captions', 'comp', 'dust') + PLANES or L.get('matte') or 'plugin' in L or self._moving_matrix(L) or \
+        if L['type'] in ('video', 'captions', 'comp', 'dust') + PLANES or L.get('matte') or L.get('mattes') or 'plugin' in L or self._moving_matrix(L) or \
                 L.get('text_expr') is not None or L.get('animate') or L.get('seq') is not None or \
-                (L['z'] is not None and self.f.camera is not None):
+                (effective_z(L, t) is not None and self.f.camera is not None):
             return False
         if any(isinstance(v, Prop) and v.animated for fx in (L.get('effects') or []) for v in fx['p'].values()):
             return False
@@ -1013,9 +1457,10 @@ class Renderer:
             from . import paths
             if paths.animated(L):                              # a morph, an animated offset or repeater, a text running along
                 return False
-        if any(isinstance(L.get(k), Prop) and L[k].animated for k in ('position', 'scale', 'opacity', 'size', 'rotation', 'blur', 'center', 'trim', 'mask', 'box', 'radius')):
+        if any(isinstance(L.get(k), Prop) and L[k].animated for k in ('position', 'shift', 'scale', 'opacity', 'size', 'rotation', 'blur', 'center', 'trim', 'mask', 'box', 'radius')):
             return False
-        if isinstance((L.get('stroke') or {}).get('dash_offset'), Prop) and L['stroke']['dash_offset'].animated:
+        st_d = L.get('stroke') or {}
+        if any(isinstance(st_d.get(k_), Prop) and st_d[k_].animated for k_ in ('dash_offset', 'taper_start', 'taper_end', 'taper_min')):
             return False
         if any(v.animated for s_ in (L.get('shadow') or []) for v in s_.values() if isinstance(v, Prop)) or \
                 any(v.animated for _, v in (L.get('filter') or [])):
@@ -1173,25 +1618,59 @@ class Renderer:
             bvx, bvy = bv if isinstance(bv, tuple) else (bv, bv)
             bcov = J @ np.diag([bvx * bvx, bvy * bvy]) @ J.T
             bx, by = (v / 3 for v in cov_reach(bcov))
+        dof = camera_dof(self.f, L, p, t) * k
+        if dof > 0.05:
+            bx, by = math.hypot(bx, dof), math.hypot(by, dof)
+            if bcov is not None:
+                bcov = bcov + np.eye(2) * (dof * dof)
         fxs = [(fx, {n: (v.at(t) if isinstance(v, Prop) else v) for n, v in fx['p'].items()}) for fx in (L.get('effects') or [])]
         reach = 3 * max(bx, by) + sum(fx['def'][2](pv, jmax if pv.get('space') == 'layer' else sk) for fx, pv in fxs if fx['def'][2])
         reach += max([3 * sh['blur'].at(t) * (jmax if sh.get('space') == 'layer' else sk) / 2 +
                       (max(map(abs, sh['offset'].at(t))) + max(0.0, sh['spread'].at(t))) * max(sk, jmax) for sh in (L.get('shadow') or [])], default=0)
         M = None
-        if L.get('matte'):
-            M = self.matte(L['matte'], t)
+        mlist = L.get('mattes') or ([L['matte']] if L.get('matte') else [])
+        if mlist:
+            M = self.layer_matte(mlist, t)
             if M is None:
                 return
-        maps = [self.fx_map(fx['map'], t) if fx.get('map') else None for fx, _ in fxs]
+        a_bg = None
+        maps = []
+        for fx, _ in fxs:
+            if not fx.get('map'):
+                maps.append(None)
+            elif fx['map'] == 'backdrop':
+                if a_bg is None:
+                    a_bg = self.alpha.copy() if self.alpha is not None else np.ones((self.H, self.W, 1), np.float32)
+                maps.append(np.concatenate([img.copy(), a_bg], -1))
+            else:
+                maps.append(self.fx_map(fx['map'], t))
         self._pad = int(math.ceil(reach))                      # what lies just outside the frame still blurs/glows into it
         try:
-            n, h = self.mb_samples(L, t)
-            ras = self._draw_at(L, t, p) if n <= 1 else self._motion_blur(L, t, n, h)
+            if L['type'] == 'adjustment':                      # AE Adjustment Layer: snapshot of everything drawn underneath so far
+                a_snap = self.alpha.copy() if self.alpha is not None else np.ones((self.H, self.W, 1), np.float32)
+                rgb_snap = img / np.maximum(a_snap, 1e-6) if self.alpha is not None else img.copy()
+                ras = (0, 0, rgb_snap, a_snap, None)
+            else:
+                n, h = self.mb_samples(L, t)
+                ras = self._draw_at(L, t, p) if n <= 1 else self._motion_blur(L, t, n, h)
         finally:
             self._pad = 0
         if ras is None:
             return
         X0, Y0, rgb, a, key = ras
+        if not L.get('clip_effects', True) and (clip is not None or M is not None):   # mask/wipe cuts the layer BEFORE blur/bloom/shadows
+            a = np.array(a, np.float32, copy=True)
+            if clip is not None:
+                a *= rect_mask(X0, Y0, X0 + a.shape[1], Y0 + a.shape[0], clip)[..., None]
+            if M is not None:
+                h_, w_ = a.shape[:2]
+                cx0, cy0 = max(0, X0), max(0, Y0)
+                cx1, cy1 = min(self.W, X0 + w_), min(self.H, Y0 + h_)
+                ma = np.zeros_like(a)
+                if cx0 < cx1 and cy0 < cy1:
+                    ma[cy0 - Y0:cy1 - Y0, cx0 - X0:cx1 - X0, 0] = M[cy0:cy1, cx0:cx1]
+                a *= ma
+            clip, M, key = None, None, None
         if bcov is not None and max(bx, by) > 0.25:            # in the layer's own px: an ellipse through its matrix
             Rx, Ry = int(math.ceil(3 * bx)) + 1, int(math.ceil(3 * by)) + 1
             pm = blur_cov(np.pad(np.concatenate([rgb * a, a], -1), ((Ry, Ry), (Rx, Rx), (0, 0))), bcov)
@@ -1274,6 +1753,30 @@ class Renderer:
             mode, self.mode = getattr(self, 'mode', 'normal'), 'normal'
             self._put(img, SX, SY, sa * (sop * op), np.array(sh['color'], np.float32), clip)
             self.mode = mode
+        if L['type'] == 'adjustment' and L.get('blend', 'normal') == 'normal' and not L.get('shadow'):
+            # In-place canvas replacement: preserves exact semi-transparent alpha inside transparent comps/groups
+            w_adj = np.full((self.H, self.W, 1), float(op), np.float32)
+            if clip is not None:
+                w_adj *= rect_mask(0, 0, self.W, self.H, clip)[..., None]
+            if M is not None:
+                w_adj *= M[..., None]
+            adj_pm = np.zeros((self.H, self.W, 3), np.float32)
+            adj_a = np.zeros((self.H, self.W, 1), np.float32)
+            h_, w_ = a.shape[:2]
+            x0, y0 = max(0, X0), max(0, Y0)
+            x1, y1 = min(self.W, X0 + w_), min(self.H, Y0 + h_)
+            if x0 < x1 and y0 < y1:
+                sa = a[y0 - Y0:y1 - Y0, x0 - X0:x1 - X0]
+                srgb = rgb[y0 - Y0:y1 - Y0, x0 - X0:x1 - X0] if isinstance(rgb, np.ndarray) and rgb.ndim == 3 else rgb
+                adj_pm[y0:y1, x0:x1] = srgb * sa
+                adj_a[y0:y1, x0:x1] = sa
+            if self.alpha is not None:
+                img[:] = img * (1.0 - w_adj) + adj_pm * w_adj
+                self.alpha[:] = self.alpha * (1.0 - w_adj) + adj_a * w_adj
+            else:
+                img[:] = img * (1.0 - w_adj) + (adj_pm + img * (1.0 - adj_a)) * w_adj
+            self._matte = None
+            return
         self.mode = L.get('blend', 'normal')
         self._put(img, X0, Y0, a * op, rgb, clip)
         self.mode, self._matte = 'normal', None
@@ -1290,9 +1793,8 @@ class Renderer:
         a8 = np.clip(np.round(a * 255), 0, 255).astype(np.uint8)
         im = skia.Image.fromarray(np.ascontiguousarray(np.repeat(a8[..., None], 4, -1)), colorType=skia.kRGBA_8888_ColorType,
                                   alphaType=skia.kPremul_AlphaType)
-        surf = skia.Surface(r[2] - r[0], r[3] - r[1])
+        surf, buf = skia_buf(r[2] - r[0], r[3] - r[1])          # straight into numpy: no clear, no copy out
         c = surf.getCanvas()
-        c.clear(skia.Color4f(0, 0, 0, 0))
         c.translate(-r[0], -r[1])
         c.concat(skia_matrix(Mc))
         c.drawImageRect(im, skia.Rect.MakeWH(w, h), skia.SamplingOptions(skia.CubicResampler.Mitchell()), skia.Paint(AntiAlias=True))
@@ -1327,7 +1829,7 @@ class Renderer:
             cx, cy, s, _ = p
             rot = p.rot if getattr(p, 'rot', None) is not None else (L['rotation'].at(t) if L.get('rotation') else 0.0)
             if L['type'] == 'shape':
-                ax, ay = L['anchor']
+                ax, ay = shape_anchor(L, t)
             else:
                 w, h = content_size(self.f, L, t)
                 fx_, fy_ = anchor(L, (w, h), t)
@@ -1376,7 +1878,7 @@ class Renderer:
         rot = p.rot if getattr(p, 'rot', None) is not None else (L['rotation'].at(t) if L.get('rotation') else 0.0)
         return getattr(self, 'draw_' + ('plugin' if 'plugin' in L else L['type']))(L, tc, cx * k - ox, cy * k - oy, s * k, rot)
 
-    NO_MB = ('group', 'captions', 'noise', 'gradient', 'dust', 'camera')
+    NO_MB = ('group', 'captions', 'noise', 'gradient', 'dust', 'camera', 'adjustment')
 
     def mb_samples(self, L, t):
         """motion blur as in After Effects (shutter 180° by default, centred on the frame): how many sub-frame samples
@@ -1400,7 +1902,23 @@ class Renderer:
         d = sum(segs)
         if d * self.k > 2 * mb['step'] and max(segs) > 0.6 * d:
             return 1, h
-        n = int(math.ceil(d * self.k / mb['step']))
+        step = mb['step']
+        if L.get('blur') is not None:
+            # a layer blurred by σ: copies closer than ~σ apart sum to the same smear, so they need not be closer — a
+            # blurred vignette growing by a few px a frame was drawn 4–5 times a frame for nothing (σ in frame px from
+            # the layer's on-screen size; the smaller axis of an [x, y] blur)
+            bv = L['blur'].at(t)
+            sig = min(bv) if isinstance(bv, (list, tuple)) else float(bv)
+            if L['type'] == 'shape':                       # the box corners() measured: a shape's path bounds
+                pb = shape_path(L, t).computeTightBounds()
+                w_, h_ = pb.width(), pb.height()
+            else:
+                w_, h_ = content_size(self.f, L, t)
+            if sig > 0 and w_ > 0 and h_ > 0:
+                q = [cs[0][i] for i in (0, 1, 3, 2)]             # corners() gives TL TR BL BR: walk them round
+                area = abs(sum(q[i][0] * q[(i + 1) % 4][1] - q[(i + 1) % 4][0] * q[i][1] for i in range(4))) / 2
+                step = max(step, 0.75 * sig * math.sqrt(area / (w_ * h_)) * self.k)
+        n = int(math.ceil(d * self.k / step))
         return (1 if n <= 1 else min(mb['max'], n)), h
 
     def _motion_blur(self, L, t, n, h):
@@ -1483,6 +2001,18 @@ class Renderer:
         finally:
             self.alpha = alpha
 
+    def layer_matte(self, mlist, t):
+        """multiply one or more mattes (`cutout` + curve `mask` + `matte`) into a single float32 frame mask"""
+        if len(mlist) == 1:
+            return self.matte(mlist[0], t)
+        acc = None
+        for mt in mlist:
+            m = self.matte(mt, t)
+            if m is None:
+                return None
+            acc = m if acc is None else (acc * m)
+        return acc
+
     def matte(self, mt, t):
         """a track matte (After Effects): another layer, drawn into its own frame, decides where this one shows —
         by its alpha or its brightness, or the inverse. None: nothing shows."""
@@ -1563,16 +2093,15 @@ class Renderer:
         X0, Y0, X1, Y1 = max(X0, -64), max(Y0, -64), min(X1, self.W + 64), min(Y1, self.H + 64)
         if X0 >= X1 or Y0 >= Y1:
             return None
-        surf = skia.Surface(X1 - X0, Y1 - Y0)
+        surf, buf = skia_buf(X1 - X0, Y1 - Y0)          # straight into numpy: no clear, no copy out
         c = surf.getCanvas()
-        c.clear(skia.Color4f(0, 0, 0, 0))
         c.translate(cx - X0, cy - Y0)
         c.rotate(rot)
         c.drawImageRect(sk_img, skia.Rect.MakeXYWH(-ax * s * w, -ay * s * h, s * w, s * h), skia.SamplingOptions(skia.CubicResampler.Mitchell()),
                         skia.Paint(AntiAlias=True))
-        return self._skia_out(surf.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType), X0, Y0, 1)
+        return self._skia_out(buf, X0, Y0, 1)
 
-    FULL = ('gradient', 'noise', 'dust', 'captions', 'comp')
+    FULL = ('gradient', 'noise', 'dust', 'captions', 'comp', 'adjustment')
 
     def _members(self, G, t):
         """the layers a collapsing group draws at t, with their placements"""
@@ -1689,9 +2218,8 @@ class Renderer:
                 return None
             X0, Y0, X1, Y1 = r
             ss = 2
-            surf = skia.Surface((X1 - X0) * ss, (Y1 - Y0) * ss)
+            surf, buf = skia_buf((X1 - X0) * ss, (Y1 - Y0) * ss)          # straight into numpy: no clear, no copy out
             c = surf.getCanvas()
-            c.clear(skia.Color4f(0, 0, 0, 0))
             c.scale(ss, ss)
             c.translate(-X0, -Y0)
             c.concat(skia_matrix(M))
@@ -1701,7 +2229,7 @@ class Renderer:
                 fn, _ = L['plugin']
                 pv = {n: (v.at(t) if isinstance(v, Prop) else v) for n, v in L['params'].items()}
                 fn(c, pv, w, h, Fx(math.sqrt(abs(np.linalg.det(M[:2, :2]))), t, t - L['in'], self.k))
-            return self._skia_out(surf.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType), X0, Y0, ss)
+            return self._skia_out(buf, X0, Y0, ss)
         if ty == 'image' and L.get('tile'):
             return self._tile(L, t, M)
         w, h = content_size(self.f, L, t)
@@ -1866,9 +2394,9 @@ class Renderer:
                 # coverage 0.36 came out 0.17 (found by test_extrude.py against the same letter drawn flat)
                 pm = np.concatenate([a[..., :3], a[..., 3:] * 255], -1)
                 got = (0.0, 0.0, L['psize'][0], L['psize'][1], Image.fromarray(np.clip(np.round(pm), 0, 255).astype(np.uint8), 'RGBa'))
-            elif L['type'] == 'svg':                           # a vector picture, drawn at the size it shows at
+            elif L['type'] == 'svg':                           # a vector picture, drawn at the size it shows at (supports trim)
                 from . import svg
-                got = svg.render(L, sc)
+                got = svg.render(L, sc, tf)
             elif L['type'] == 'puppet':                        # a picture bent by pins
                 from . import puppet
                 got = puppet.render(self.f, L, tf, sc)
@@ -2014,13 +2542,12 @@ class Renderer:
             lv = hit[1]
             rgb, a = mip.place(lv, w, h, [list(np.linalg.inv(M).ravel())], r, (lv[0].shape[1] / w, lv[0].shape[0] / h, 0.0, 0.0), mip.CLAMP)
             return X0, Y0, rgb, a, None
-        surf = skia.Surface(X1 - X0, Y1 - Y0)
+        surf, buf = skia_buf(X1 - X0, Y1 - Y0)          # straight into numpy: no clear, no copy out
         c = surf.getCanvas()
-        c.clear(skia.Color4f(0, 0, 0, 0))
         c.translate(-X0, -Y0)
         c.concat(skia_matrix(M))
         c.drawImageRect(sk_img, skia.Rect.MakeWH(w, h), skia.SamplingOptions(skia.CubicResampler.Mitchell()), skia.Paint(AntiAlias=True))
-        return self._skia_out(surf.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType), X0, Y0, 1)
+        return self._skia_out(buf, X0, Y0, 1)
 
     def draw_solid(self, L, t, cx, cy, s, rot):
         if rot:
@@ -2093,7 +2620,7 @@ class Renderer:
         if rot:
             return self._rotated(L, t, cx, cy, s, rot, Image.fromarray(pm, 'RGBa'), None)
         src = Image.fromarray(np.pad(pm, ((PAD, PAD), (PAD, PAD), (0, 0))), 'RGBa')
-        return self._raster(L, t, cx, cy, s / self.k, src, (pm.shape[1], pm.shape[0]))   # rendered at k× already
+        return self._raster(L, t, cx, cy, s, src, (pm.shape[1], pm.shape[0]))   # s holds the frame's scale k already (s / k doubled a comp at k ≠ 1)
 
     def _shape_paint(self, c, L, t, path=None, pe=None, trim=None, b=None):
         """fill, stroke (dash, trim), arrowheads of a shape on a canvas already in the shape's own coordinates"""
@@ -2129,16 +2656,33 @@ class Renderer:
         if L['fill'] and path_closed(L):
             c.drawPath(path, paint_of(L['fill'], b))
         if st:
-            paint = paint_of(st['color'], b)
-            paint.setStyle(skia.Paint.kStroke_Style)
-            paint.setStrokeWidth(st['width'])
-            paint.setStrokeCap({'round': skia.Paint.kRound_Cap, 'butt': skia.Paint.kButt_Cap, 'square': skia.Paint.kSquare_Cap}[st['cap']])
-            paint.setStrokeJoin({'round': skia.Paint.kRound_Join, 'miter': skia.Paint.kMiter_Join, 'bevel': skia.Paint.kBevel_Join}[st['join']])
-            dash = skia.DashPathEffect.Make(list(st['dash']), float(st['dash_offset'].at(t))) if st['dash'] else None
-            effects = [e for e in (pe, dash) if e]
-            if effects:
-                paint.setPathEffect(effects[0] if len(effects) == 1 else skia.PathEffect.MakeCompose(effects[1], effects[0]))
-            c.drawPath(path, paint)
+            tp_s = st['taper_start'].at(t) if isinstance(st.get('taper_start'), Prop) else 0.0
+            tp_e = st['taper_end'].at(t) if isinstance(st.get('taper_end'), Prop) else 0.0
+            tp_m = st['taper_min'].at(t) if isinstance(st.get('taper_min'), Prop) else 0.0
+            al_mode = st.get('align', 'center')
+            use_clip_align = al_mode in ('inside', 'outside') and path_closed(L)
+            eff_w = st['width'] * (2.0 if use_clip_align else 1.0)
+            if use_clip_align:
+                c.save()
+                c.clipPath(path, skia.ClipOp.kIntersect if al_mode == 'inside' else skia.ClipOp.kDifference, True)
+            if tp_s > 1e-4 or tp_e > 1e-4:
+                from . import paths
+                rib = paths.tapered_stroke(path, eff_w, trim, tp_s, tp_e, tp_m, st['cap'])
+                if not rib.isEmpty():
+                    c.drawPath(rib, paint_of(st['color'], b))
+            else:
+                paint = paint_of(st['color'], b)
+                paint.setStyle(skia.Paint.kStroke_Style)
+                paint.setStrokeWidth(eff_w)
+                paint.setStrokeCap({'round': skia.Paint.kRound_Cap, 'butt': skia.Paint.kButt_Cap, 'square': skia.Paint.kSquare_Cap}[st['cap']])
+                paint.setStrokeJoin({'round': skia.Paint.kRound_Join, 'miter': skia.Paint.kMiter_Join, 'bevel': skia.Paint.kBevel_Join}[st['join']])
+                dash = skia.DashPathEffect.Make(list(st['dash']), float(st['dash_offset'].at(t))) if st['dash'] else None
+                effects = [e for e in (pe, dash) if e]
+                if effects:
+                    paint.setPathEffect(effects[0] if len(effects) == 1 else skia.PathEffect.MakeCompose(effects[1], effects[0]))
+                c.drawPath(path, paint)
+            if use_clip_align:
+                c.restore()
             if L['arrow']:
                 for end in (('end', 'both'), ('start', 'both')):
                     if L['arrow'] not in end:
@@ -2160,7 +2704,7 @@ class Renderer:
             pe = skia.TrimPathEffect.Make(float(trim[0]), float(trim[1]))
         else:
             pe = None
-        ax, ay = L['anchor']
+        ax, ay = shape_anchor(L, t)
         b = path.computeTightBounds()
         grow = (st['width'] * 3 + 4) if st else 2
         th = math.radians(rot)
@@ -2171,16 +2715,15 @@ class Renderer:
         X1, Y1 = min(self.W + e, math.ceil(max(q[0] for q in pts))), min(self.H + e, math.ceil(max(q[1] for q in pts)))
         if X0 >= X1 or Y0 >= Y1:
             return None
-        surf = skia.Surface((X1 - X0) * ss, (Y1 - Y0) * ss)
+        surf, buf = skia_buf((X1 - X0) * ss, (Y1 - Y0) * ss)          # straight into numpy: no clear, no copy out
         c = surf.getCanvas()
-        c.clear(skia.Color4f(0, 0, 0, 0))
         c.scale(ss, ss)
         c.translate(cx - X0, cy - Y0)
         c.rotate(rot)
         c.scale(s, s)
         c.translate(-ax, -ay)
         self._shape_paint(c, L, t, path, pe, trim, b)
-        return self._skia_out(surf.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType), X0, Y0, ss)
+        return self._skia_out(buf, X0, Y0, ss)
 
     def draw_plugin(self, L, t, cx, cy, s, rot, ss=2):
         """a layer type from a plugin (@layer_type): the plugin draws its box (0..w, 0..h, centred on the position) on a
@@ -2207,23 +2750,23 @@ class Renderer:
         X1, Y1 = min(self.W + e, math.ceil(max(q[0] for q in pts))), min(self.H + e, math.ceil(max(q[1] for q in pts)))
         if X0 >= X1 or Y0 >= Y1:
             return None
-        surf = skia.Surface((X1 - X0) * ss, (Y1 - Y0) * ss)
+        surf, buf = skia_buf((X1 - X0) * ss, (Y1 - Y0) * ss)          # straight into numpy: no clear, no copy out
         c = surf.getCanvas()
-        c.clear(skia.Color4f(0, 0, 0, 0))
         c.scale(ss, ss)
         c.translate(cx - X0, cy - Y0)
         c.rotate(rot)
         c.scale(s, s)
         c.translate(-w / 2, -h / 2)
         fn(c, pv, w, h, fx)
-        return self._skia_out(surf.makeImageSnapshot().toarray(colorType=skia.kRGBA_8888_ColorType, alphaType=skia.kPremul_AlphaType), X0, Y0, ss)
+        return self._skia_out(buf, X0, Y0, ss)
 
     def draw_noise(self, L, t, cx, cy, s, rot):
         """static fractal value noise (like SVG feTurbulence fractalNoise): film grain, paper fibre, mottle"""
         key = (L['id'], self.W, self.H, self.ox, self.oy)
         if key not in self._grad:
-            n = fractal_noise(self.f.W * self.k, self.f.H * self.k, L['frequency'], L['octaves'], L['seed'], self.k)
-            n = n[self.oy:self.oy + self.H, self.ox:self.ox + self.W]
+            n = fractal_noise(int(round(self.f.W * self.k)), int(round(self.f.H * self.k)), L['frequency'], L['octaves'], L['seed'], self.k)
+            oy, ox = int(round(self.oy)), int(round(self.ox))           # k = 0.5 (draft) makes the view offsets floats
+            n = n[oy:oy + self.H, ox:ox + self.W]
             a, b = L['levels']
             if L['color'] is None:
                 self._grad[key] = (np.repeat(n[..., None] * 255, 3, -1), np.ones(n.shape + (1,), np.float32))
@@ -2257,6 +2800,10 @@ class Renderer:
                 dx, dy = math.sin(a), -math.cos(a)
                 half = 0.5 * (abs(dx) * FW + abs(dy) * FH)
                 u = ((xs - 0.5) * FW * dx + (ys - 0.5) * FH * dy) / (2 * half) + 0.5
+            elif L['kind'] == 'conic':
+                gx, gy = L['center'].at(t)
+                ang = (np.degrees(np.arctan2((xs - gx) * FW, -(ys - gy) * FH)) - L['angle']) % 360.0
+                u = (ang / 360.0).astype(np.float32)
             else:
                 (gx, gy), (rx, ry) = L['center'].at(t), L['radius']
                 u = np.sqrt(((xs - gx) / rx) ** 2 + ((ys - gy) / ry) ** 2)
@@ -2298,7 +2845,8 @@ class Renderer:
     def _glyphs(self, L, text, align, cx, cy, s, rot, colors, lin=None, sel=None, per=None):
         """(X0, Y0, {rgb: coverage}) for a laid-out text, turned by `rot` degrees around the layer position;
         colors(char_index) → rgb. With a `stroke` the glyph outlines are stroked (FreeType stroker) instead of filled."""
-        glyphs, (bw, bh) = text_layout(L['font'], L['size'], text, align, L['line_height'], L.get('tracking', 0.0), L.get('features', ''))
+        sz_ = text_size_of(L, text) if L['type'] == 'text' else L['size']
+        glyphs, (bw, bh) = text_layout(L['font'], sz_, text, align, L['line_height'], L.get('tracking', 0.0), L.get('features', ''))
         faces = [face(n) for n in str(L['font']).split('|')]
         if lin is None:                                        # layer px offset → frame px offset: turn and even scale
             th = math.radians(rot)
@@ -2309,7 +2857,7 @@ class Renderer:
         ax, ay = anchor(L, (bw, bh), getattr(self, '_now', 0.0))
         lx, ly = -bw * ax, -bh * ay                            # layout origin relative to the layer position, in layer px
         sm = math.sqrt(max(m00 * m00 + m10 * m10, m01 * m01 + m11 * m11))
-        pad = sm * L['size'] + 6 + (sm * L.get('stroke', {}).get('width', 0) if L.get('stroke') else 0)
+        pad = sm * sz_ + 6 + (sm * L.get('stroke', {}).get('width', 0) if L.get('stroke') else 0)
         q = [(m00 * x + m01 * y, m10 * x + m11 * y) for x in (lx, lx + bw) for y in (ly, ly + bh)]
         e = self._pad
         X0 = max(-e, math.floor(cx + min(v[0] for v in q) - pad))
@@ -2333,16 +2881,36 @@ class Renderer:
             if sel is not None and ci not in sel:
                 continue
             px, py = lx + gx, ly + gy
-            if per is not None and ci in per:                  # a text animator moves and scales this glyph on its own
-                dx, dy, gs, ux, uy = per[ci]
-                px, py = lx + ux + gs * (gx - ux) + dx, ly + uy + gs * (gy - uy) + dy
-                mxx, mxy, myx, myy = (v * gs for v in base)
+            if per is not None and ci in per:                  # a text animator moves, scales, turns or skews this glyph
+                ent = per[ci]
+                dx, dy, gs, ux, uy = ent[:5]
+                if len(ent) > 5:
+                    rot_u, skew_u = ent[5], ent[6]
+                    cr, sr = math.cos(math.radians(rot_u)), math.sin(math.radians(rot_u))
+                    sk_t = math.tan(math.radians(skew_u))
+                    rx, ry = gx - ux, gy - uy
+                    rx_s = rx - sk_t * ry                      # italic/forward slant: top shifts right (+x) where ry < 0
+                    tx_u = gs * (cr * rx_s - sr * ry)
+                    ty_u = gs * (sr * rx_s + cr * ry)
+                    px, py = lx + ux + tx_u + dx, ly + uy + ty_u + dy
+                    # Compose layer linear transform `lin` (y-down) with unit linear transform U = gs * R(rot_u) * Skew(-sk_t)
+                    u00, u01 = gs * cr, gs * (-cr * sk_t - sr)
+                    u10, u11 = gs * sr, gs * (-sr * sk_t + cr)
+                    l00 = m00 * u00 + m01 * u10
+                    l01 = m00 * u01 + m01 * u11
+                    l10 = m10 * u00 + m11 * u10
+                    l11 = m10 * u01 + m11 * u11
+                    mxx, mxy, myx, myy = l00, -l01, -l10, l11
+                else:
+                    px, py = lx + ux + gs * (gx - ux) + dx, ly + uy + gs * (gy - uy) + dy
+                    mxx, mxy, myx, myy = (v * gs for v in base)
             else:
                 mxx, mxy, myx, myy = base
             X, Y = cx + m00 * px + m01 * py, cy + m10 * px + m11 * py   # glyph origin (baseline) in frame px, fractional
             ix, iy = math.floor(X), math.floor(Y)
             f, g = faces[g >> FALLBACK], g & ((1 << FALLBACK) - 1)
-            f.set_char_size(int(round(L['size'] * 64)))
+            sz_g = text_size_of(L, text_of(L, getattr(self, '_now', 0.0))) if L['type'] == 'text' else L['size']
+            f.set_char_size(int(round(sz_g * 64)))
             f.set_transform(ft.Matrix(int(round(mxx * 65536)), int(round(mxy * 65536)), int(round(myx * 65536)), int(round(myy * 65536))),
                             ft.Vector(int(round((X - ix) * 64)), int(round(-(Y - iy) * 64))))
             f.load_glyph(g, FT_FLAGS)
@@ -2388,16 +2956,47 @@ class Renderer:
     def draw_text(self, L, t, cx, cy, s, rot, lin=None):
         if L.get('animate'):
             return self._animated_text(L, t, cx, cy, s, rot, lin)
-        return self._text(L, text_of(L, t), L['align'], cx, cy, s, rot, lambda ci: L['color'], None, lin)
+        txt = text_of(L, t)
+        cfn, skey = span_colors(L, txt)
+        return self._text(L, txt, L['align'], cx, cy, s, rot, cfn, skey, lin)
+
+    def _clip_line_cov(self, L, text, align, cx, cy, s, rot, lin, rX0, rY0, cov_d, y_top, y_bot):
+        """Anti-aliased per-line scissor mask in the text's own layout coordinates (works under scale, rotation & 3D)"""
+        sz_ = text_size_of(L, text)
+        _, (bw, bh) = text_layout(L['font'], sz_, text, align, L['line_height'], L.get('tracking', 0.0), L.get('features', ''))
+        if lin is None:
+            th = math.radians(rot)
+            co, si = math.cos(th), math.sin(th)
+            lin = (s * co, -s * si, s * si, s * co)
+        m00, m01, m10, m11 = lin
+        det = m00 * m11 - m01 * m10
+        if abs(det) < 1e-9:
+            return cov_d
+        ax, ay = anchor(L, (bw, bh), getattr(self, '_now', 0.0))
+        lx, ly = -bw * ax, -bh * ay
+        any_c = next(iter(cov_d.values()))
+        hh, ww = any_c.shape
+        ys, xs = np.mgrid[0:hh, 0:ww].astype(np.float32)
+        X = rX0 + xs + 0.5 - cx
+        Y = rY0 + ys + 0.5 - cy
+        lay_y = (-m10 * X + m00 * Y) / det - ly
+        unit_y = max(math.hypot(m10, m00) / abs(det), 1e-4)
+        mask = np.clip((lay_y - y_top) / unit_y + 0.5, 0.0, 1.0) * np.clip((y_bot - lay_y) / unit_y + 0.5, 0.0, 1.0)
+        return {col: c * mask for col, c in cov_d.items()}
 
     def _animated_text(self, L, t, cx, cy, s, rot, lin):
-        """a text animator: units at rest are drawn together; each moving unit gets its own raster, blur and opacity"""
+        """a text animator: units at rest are drawn together; each moving unit gets its own raster, blur, turn, tracking and line clip"""
         A = L['animate']
         text = text_of(L, t)
-        desc, units = text_units(L['font'], L['size'], text, L['align'], L['line_height'], L.get('tracking', 0.0), L.get('features', ''), A['by'])
+        sz_ = text_size_of(L, text)
+        cfn, _ = span_colors(L, text)
+        f0 = face(str(L['font']).split('|')[0])
+        asc = f0.ascender / f0.units_per_EM * sz_
+        desc, units = text_units(L['font'], sz_, text, L['align'], L['line_height'], L.get('tracking', 0.0), L.get('features', ''), A['by'])
         rest, moving = set(), []
         for n, (cis, x0, x1, y) in enumerate(units):
-            st = {k: v for k, v in self.f.ANIM_PROPS.items()} if hasattr(self.f, 'ANIM_PROPS') else {'x': 0.0, 'y': 0.0, 'scale': 1.0, 'opacity': 1.0, 'blur': 0.0}
+            st = {k: v for k, v in self.f.ANIM_PROPS.items()} if hasattr(self.f, 'ANIM_PROPS') else \
+                {'x': 0.0, 'y': 0.0, 'scale': 1.0, 'rotation': 0.0, 'skew': 0.0, 'tracking': 0.0, 'opacity': 1.0, 'blur': 0.0}
             t0 = A['at'] + (min(cis) if A['by'] == 'letters' else n) * A['stagger']   # letters: spaces take their step too, as in CSS
             done = True
             for k, (v0, d, e) in A['props'].items():
@@ -2411,15 +3010,28 @@ class Renderer:
                 moving.append((cis, x0, x1, y, st))
         parts = []
         if rest:
-            r = self._glyphs(L, text, L['align'], cx, cy, s, rot, lambda ci: L['color'], lin, sel=rest)
+            r = self._glyphs(L, text, L['align'], cx, cy, s, rot, cfn, lin, sel=rest)
             if r and r[2]:
-                parts.append((r[0], r[1], np.minimum(1, sum(r[2].values())), 0.0, 1.0))
+                parts.append((r[0], r[1], r[2] if L.get('spans') else np.minimum(1, sum(r[2].values())), 0.0, 1.0))
         for cis, x0, x1, y, st in moving:
-            uy = y + (desc if A['origin'] == 'bottom' else -L['size'] * 0.35)
-            per = {ci: (st['x'], st['y'], st['scale'], (x0 + x1) / 2, uy) for ci in cis}
-            r = self._glyphs(L, text, L['align'], cx, cy, s, rot, lambda ci: L['color'], lin, sel=cis, per=per)
+            uy = y + (desc if A['origin'] == 'bottom' else -sz_ * 0.35)
+            ux = (x0 + x1) * 0.5
+            sorted_cis = sorted(cis)
+            mid_k = (len(sorted_cis) - 1) * 0.5
+            trk = st.get('tracking', 0.0)
+            rot_u, skew_u = st.get('rotation', 0.0), st.get('skew', 0.0)
+            has_turn = abs(rot_u) > 1e-5 or abs(skew_u) > 1e-5
+            per = {}
+            for k_idx, ci in enumerate(sorted_cis):
+                dx_ci = st['x'] + (k_idx - mid_k) * trk
+                per[ci] = (dx_ci, st['y'], st['scale'], ux, uy, rot_u, skew_u) if has_turn else (dx_ci, st['y'], st['scale'], ux, uy)
+            r = self._glyphs(L, text, L['align'], cx, cy, s, rot, cfn, lin, sel=cis, per=per)
             if r and r[2]:
-                parts.append((r[0], r[1], np.minimum(1, sum(r[2].values())), st['blur'], st['opacity']))
+                cov_d = r[2]
+                if A.get('clip_lines'):
+                    cov_d = self._clip_line_cov(L, text, L['align'], cx, cy, s, rot, lin, r[0], r[1], cov_d,
+                                                y - asc - sz_ * 0.08, y + desc + sz_ * 0.08)
+                parts.append((r[0], r[1], cov_d if L.get('spans') else np.minimum(1, sum(cov_d.values())), st['blur'], st['opacity']))
         if not parts:
             return None
         sm = s if lin is None else math.sqrt(abs(lin[0] * lin[3] - lin[1] * lin[2]))
@@ -2427,6 +3039,29 @@ class Renderer:
 
     def _combine_parts(self, L, parts, sm):
         """letters in flight, each with its own blur and opacity, laid over each other like layers"""
+        if L.get('spans'):
+            boxes = []
+            for X0, Y0, cov_d, b, o in parts:
+                any_c = next(iter(cov_d.values()))
+                R = int(math.ceil(3 * b * sm)) + 1 if b > 0.05 else 0
+                boxes.append((X0 - R, Y0 - R, X0 + any_c.shape[1] + R, Y0 + any_c.shape[0] + R))
+            X0, Y0 = min(b[0] for b in boxes), min(b[1] for b in boxes)
+            X1, Y1 = max(b[2] for b in boxes), max(b[3] for b in boxes)
+            pm = np.zeros((Y1 - Y0, X1 - X0, 4), np.float32)
+            for (px0, py0, cov_d, b, o), bx in zip(parts, boxes):
+                tot = np.minimum(1.0, sum(cov_d.values()))
+                rgb_p = sum(c[..., None] * np.array(col, np.float32) for col, c in cov_d.items()) / np.maximum(tot, 1e-6)[..., None]
+                part_pm = np.concatenate([rgb_p * (tot * o)[..., None], (tot * o)[..., None]], -1)
+                if b > 0.05:
+                    R = px0 - bx[0]
+                    part_pm = gauss_shift(np.pad(part_pm, ((R, R), (R, R), (0, 0))), b * sm, 0, 0)
+                    px0, py0 = bx[0], bx[1]
+                reg = pm[py0 - Y0:py0 - Y0 + part_pm.shape[0], px0 - X0:px0 - X0 + part_pm.shape[1]]
+                pa = np.clip(part_pm[..., 3:], 0.0, 1.0)
+                reg[..., :3] = reg[..., :3] * (1.0 - pa) + part_pm[..., :3]
+                reg[..., 3:] = reg[..., 3:] * (1.0 - pa) + pa
+            a = pm[..., 3:]
+            return X0, Y0, pm[..., :3] / np.maximum(a, 1e-6), a, None
         boxes = []
         for X0, Y0, c, b, o in parts:
             R = int(math.ceil(3 * b * sm)) + 1 if b > 0.05 else 0
@@ -2480,6 +3115,11 @@ def paint_of(spec, b):
         p0 = spec.get('from') or (b.left(), b.top())
         p1 = spec.get('to') or (b.left(), b.bottom())
         sh = skia.GradientShader.MakeLinear([skia.Point(*p0), skia.Point(*p1)], cols, pos, flags=fl)
+    elif spec['kind'] == 'conic':
+        c = spec.get('center') or (b.centerX(), b.centerY())
+        rm = skia.Matrix()
+        rm.setRotate(float(spec.get('angle', 0.0)) - 90.0, float(c[0]), float(c[1]))
+        sh = skia.GradientShader.MakeSweep(float(c[0]), float(c[1]), cols, pos, flags=fl, localMatrix=rm)
     else:
         c = spec.get('center') or (b.centerX(), b.centerY())
         sh = skia.GradientShader.MakeRadial(skia.Point(*c), float(spec.get('radius') or max(b.width(), b.height()) / 2), cols, pos, flags=fl)

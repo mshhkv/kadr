@@ -207,19 +207,7 @@ def parse(F, L, lid, out):
         spec['format'] = fm
         spec['decimal'], spec['thousands'] = str(spec.get('decimal', (vs or {}).get('decimal', '.'))), str(spec.get('thousands', (vs or {}).get('thousands', ' ')))
     out['values'] = vs
-    fonts = L.get('font', 'Arial')
-    fonts = [str(x) for x in (fonts if isinstance(fonts, list) else [fonts])]
-    if 'weight' in L:
-        fonts = [f"{x.partition('#')[0]}#wght={float(L['weight']):g}" for x in fonts]
-    for x in fonts:
-        try:
-            from .render import font_file
-            font_file(x.partition('#')[0])
-        except FileNotFoundError as e:
-            F.issue('error', str(e), lid)
-            fonts = ['Arial']
-            break
-    out['font'] = '|'.join(fonts)
+    out['font'] = F.resolve_fonts(L.get('font', 'Arial'), L.get('weight'), lid, fallback_on_err=True)
     out['progress'] = F.prop(L.get('progress', 1), f'{lid}.progress')
     out['stagger'] = min(1.0, max(0.0, float(L.get('stagger', .6))))
     out['width'] = float(L.get('width', 5))

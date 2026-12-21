@@ -155,11 +155,57 @@ def sheet(film: str, every: float = 1.0, at: list[str] | None = None, start: str
 
 @mcp.tool()
 @on_gpu
-def check(film: str, strict: bool = False) -> str:
-    """The defect report of the document (kadr check): what will look wrong, by time and layer — no rendering."""
+def check(film: str, strict: bool = False, safe: str = '', contrast: bool = False, avoid_faces: bool = False, pacing: bool = False) -> str:
+    """The defect report of the document (kadr check): what will look wrong, by time and layer. `safe`: '' | 'reels' | 'shorts' | 'tiktok'
+    (checks vertical social-UI safe zones + pixel contrast + pacing); `contrast`: verify real pixel contrast of text over its background;
+    `avoid_faces`: warn when titles or graphics overlap a visible speaker's face; `pacing`: flag >6.5s dead static stretches & micro-text."""
     from .check import run, report
     f, _ = _film(film)
-    return report(run(f, strict=strict))
+    return report(run(f, strict=strict, safe=(safe or None), contrast=contrast, avoid_faces=avoid_faces, pacing=pacing))
+
+
+@mcp.tool()
+def inspect(file: str, words: str = '', min_pause: float = 0.18, as_json: bool = False) -> str:
+    """Sensor passport of a raw video clip or photo before editing: real scene colour palette + saturated accent (#rrggbb & WCAG contrast),
+    person/face/head/shoulders pixel coordinates, HDR transfer warning, audio LUFS/peak, and safe RMS silence pauses."""
+    import json
+    from . import inspect_media as im
+    rep = im.inspect_file(file, words_path=(words or None), min_pause=min_pause)
+    return json.dumps(rep, ensure_ascii=False, indent=2) if as_json else im.format_report(rep)
+
+
+@mcp.tool()
+def preview(film: str, start: str, end: str, out: str = '', scale: float = 0.5) -> str:
+    """Fast GPU draft video preview (.mp4 with mixed audio) of the stretch [start, end] so the agent can watch motion and hear sync
+    without waiting for a full render. Returns the saved .mp4 path and duration."""
+    film_p = os.path.abspath(os.path.expanduser(film))
+    if not os.path.exists(film_p):
+        raise ToolError(f'нет файла {film_p}')
+    out_p = _out(out, ('.mp4',)) if out else os.path.join(tempfile.gettempdir(), f'kadr_preview_{int(time.time() * 1000)}.mp4')
+    t0 = time.time()
+    cmd = [sys.executable, '-m', 'kadr', 'render', film_p, '-o', out_p, '--gpu', '--draft', '--scale', str(scale), '--from', str(start), '--to', str(end)]
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=tempfile.gettempdir(), env={**os.environ, 'PYTHONSAFEPATH': '1'})
+    if r.returncode:
+        raise ToolError(f'превью не собралось:\n{r.stderr[-1200:]}')
+    return f'{out_p} ({time.time() - t0:.1f} с)'
+
+
+@mcp.tool()
+@on_gpu
+def reload() -> str:
+    """Hot-reload Kadr's Python modules and clear cached GPU films/shaders after editing the engine code."""
+    import importlib
+    _films.clear()
+    names = [m for m in list(sys.modules) if m == 'kadr' or (m.startswith('kadr.') and m != 'kadr.serve')]
+    for name in sorted(names, key=lambda s: s.count('.'), reverse=True):
+        try:
+            importlib.reload(sys.modules[name])
+        except Exception:
+            pass
+    from . import plugins
+    plugins._loaded.clear()
+    plugins.load()
+    return f'перезагружено модулей: {len(names)}; кэш сцен очищен'
 
 
 @mcp.tool()

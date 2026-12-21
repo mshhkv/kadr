@@ -13,7 +13,12 @@ from .render import Renderer, to_u8, font_file
 # the hardware encoders `kadr render --hw` may use, best first: (ffmpeg's name, its arguments, the stream's tag in mp4).
 # A row is written only after it was measured on a real machine (AGENTS.md, «Windows and Linux»): its quality figure
 # is the one that gave there what x264 crf 18 medium gives, with the same colours. The Mac's: q 85.
-HW_ENCODERS = [('hevc_videotoolbox', ['-q:v', '85'], 'hvc1')]
+# NVIDIA (17.11.2026, Windows 11, RTX 3070, driver 621.14, ffmpeg 8.1.2): constant QP 20, p5 + hq. Against the same
+# frames at crf 0, 1080×1920, 119 frames: footage + graphics 45.97 dB / 8.6 MB (x264 crf 18 medium 45.35 / 8.0),
+# pure graphics 54.4 dB / 0.96 MB (x264 52.8 / 1.12); encoding ~3× faster (0.6 s against 1.9). Not `-rc vbr -cq`:
+# without a -maxrate it sits at a default bitrate ceiling — cq 14 and cq 23 gave the same 5.8 MB, 44 dB, below x264
+HW_ENCODERS = [('hevc_videotoolbox', ['-q:v', '85'], 'hvc1'),
+               ('hevc_nvenc', ['-preset', 'p5', '-tune', 'hq', '-rc', 'constqp', '-qp', '20'], 'hvc1')]
 _hw = []
 
 
@@ -68,15 +73,17 @@ def default_jobs():
 _tl = threading.local()
 
 
-def _init(path, gpu=False):
+def _init(path, gpu=False, k=1.0):
     """a worker's renderer: per process (CPU engine) or per thread (GPU engine: the threads of one process share the
-    GPU, its buffer pool and the libraries; one prepares its frame while another waits for the GPU)"""
+    GPU, its buffer pool and the libraries; one prepares its frame while another waits for the GPU). k: the frame's
+    scale (render --scale: a draft at half size draws a quarter of the pixels)"""
     global _film
+    k = 1 if k == 1 else k                         # an int at full size: the renderer's sizes stay ints, as before --scale
     if gpu:                                        # the pixel work on the GPU (kadr_core, Rust + wgpu)
         from .gpu import GpuRenderer
-        _tl.film = GpuRenderer(Film(path))
+        _tl.film = GpuRenderer(Film(path), k)
     else:
-        _film = Renderer(Film(path))
+        _film = Renderer(Film(path), k)
 
 
 def _worker_film():
@@ -87,6 +94,8 @@ def _rgba(r, t):
     """the frame over nothing — what the film draws, with its transparency: 8-bit RGBA, colour not multiplied by alpha (the
     film's own background is left out)"""
     r.f.background = None
+    if hasattr(r, 'frame_rgba_start'):             # GPU: the division and the 8 bits on the card, a quarter of the bytes back
+        return r.frame_rgba_start(t).get()
     if hasattr(r, 'frame_comp'):
         a = r.frame_comp(t).download()
         rgb, al = a[..., :3], a[..., 3:]
@@ -102,6 +111,38 @@ ALPHA = {'.mov': ['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva44
          '.webm': ['-c:v', 'libvpx-vp9', '-pix_fmt', 'yuva420p', '-b:v', '0', '-crf', '24', '-row-mt', '1']}
 
 
+class _Feed:
+    """ffmpeg's stdin, written from a thread of its own: a write to the pipe waits while ffmpeg encodes, and without
+    this the GPU sat idle for that time — drawing and encoding took turns (Windows, RTX 3070, ProRes 4444 1080×1920:
+    ~32 ms to draw + ~45 ms to encode a frame, one after the other). A few frames are held, never more"""
+
+    def __init__(self, pipe, depth=4):
+        import queue
+        self.pipe, self.q, self.err = pipe, queue.Queue(depth), None
+        self.t = threading.Thread(target=self._run, daemon=True)
+        self.t.start()
+
+    def _run(self):
+        while (b := self.q.get()) is not None:
+            if self.err is None:
+                try:
+                    self.pipe.write(b)
+                except Exception as e:                    # ffmpeg gone: said at close(), the drawing does not hang
+                    self.err = e
+
+    def write(self, b):
+        if self.err is not None:
+            raise self.err
+        self.q.put(b)
+
+    def close(self):
+        self.q.put(None)
+        self.t.join()
+        self.pipe.close()
+        if self.err is not None:
+            raise self.err
+
+
 def _block(job):
     """render frames [i0, i1) in order (footage is read forward, no re-seeking) and encode them as one H.264 piece"""
     i0, i1, out, crf, preset = job
@@ -113,35 +154,49 @@ def _block(job):
             for i in range(i0, i1):
                 Image.fromarray(_rgba(film, i / f.fps + SAMPLE), 'RGBA').save(out % i)
             return i1 - i0
-        ff = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', f'{f.W}x{f.H}', '-r', f'{f.fps:g}', '-i', '-', *ALPHA[kind], out], stdin=subprocess.PIPE)
-        for i in range(i0, i1):
-            ff.stdin.write(_rgba(film, i / f.fps + SAMPLE).tobytes())
-        ff.stdin.close()
+        ff = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', f'{film.W}x{film.H}', '-r', f'{f.fps:g}', '-i', '-', *ALPHA[kind], out], stdin=subprocess.PIPE)
+        if hasattr(film, 'frame_rgba_start'):      # frame i is drawn on the GPU while the CPU prepares frame i + 1
+            feed, back = _Feed(ff.stdin), None    # and ffmpeg encodes the frames before them
+            for i in range(i0, i1):
+                nxt = film.frame_rgba_start(i / f.fps + SAMPLE)
+                if back is not None:
+                    feed.write(back.get().tobytes())
+                back = nxt
+            if back is not None:
+                feed.write(back.get().tobytes())
+            feed.close()
+        else:
+            for i in range(i0, i1):
+                ff.stdin.write(_rgba(film, i / f.fps + SAMPLE).tobytes())
+            ff.stdin.close()
         ff.wait()
         from .media import close_all
         close_all()
         return i1 - i0
     gpu = hasattr(film, 'frame_start')
-    ff = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba' if gpu else 'rgb24', '-s', f'{f.W}x{f.H}', '-r', f'{f.fps:g}',
+    ff = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba' if gpu else 'rgb24', '-s', f'{film.W}x{film.H}', '-r', f'{f.fps:g}',
                            '-i', '-', *(hw_encoder()[0] if preset == 'hw' else ['-c:v', 'libx264', '-crf', str(crf), '-preset', preset]), '-bf', '0',
                            # RGB → YUV by the HD matrix, and say so in the file: ffmpeg's default is the SD matrix (BT.601) with no tag, and
-                           # every player takes an untagged 1080p file for BT.709 — reds and greens came out a little off on a phone
-                           '-vf', 'scale=out_color_matrix=bt709:out_range=tv', '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
+                           # every player takes an untagged 1080p file for BT.709 — reds and greens came out a little off on a phone;
+                           # accurate_rnd+full_chroma_int+full_chroma_inp removes swscale's ~1.6/255 blue channel shift on Windows
+                           '-vf', 'scale=in_range=pc:out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int+full_chroma_inp,format=yuv420p',
+                           '-colorspace', 'bt709', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-color_range', 'tv',
                            '-pix_fmt', 'yuv420p', out],
                           stdin=subprocess.PIPE)
     if gpu:                                        # frame i is drawn on the GPU while the CPU prepares frame i + 1
-        back = None
+        feed, back = _Feed(ff.stdin), None        # and ffmpeg encodes the frames before them
         for i in range(i0, i1):
             nxt = film.frame_start(i / f.fps + SAMPLE)
             if back is not None:
-                ff.stdin.write(back.get().tobytes())
+                feed.write(back.get().tobytes())
             back = nxt
         if back is not None:
-            ff.stdin.write(back.get().tobytes())
+            feed.write(back.get().tobytes())
+        feed.close()
     else:
         for i in range(i0, i1):
             ff.stdin.write(to_u8(film.frame(i / f.fps + SAMPLE)).tobytes())
-    ff.stdin.close()
+        ff.stdin.close()
     ff.wait()
     from .media import close_all
     close_all()                                    # this worker's next block is elsewhere in the film: free its decoders
@@ -154,6 +209,11 @@ def cmd_render(a, film):
     if a.hw and not a.alpha and hw is None:                    # none: x264, said aloud
         print('kadr render --hw: аппаратного кодера, который Kadr знает, на этой машине нет — кодирую x264 (как добавить кодер своей видеокарты: AGENTS.md, «Windows and Linux»)',
               file=sys.stderr)
+    if a.scale != 1.0:
+        sw, sh = int(film.W * a.scale), int(film.H * a.scale)
+        if a.scale <= 0 or a.scale > 1 or sw % 2 or sh % 2:
+            print(f'kadr render --scale {a.scale:g}: кадр выйдет {sw}×{sh} — нужен масштаб от 0 до 1 с чётными сторонами (0.5 для 1080×1920 → 540×960)', file=sys.stderr)
+            return 1
     t0 = time.time()
     if not a.fg:
         # polite by default (15.11.2026: a render made video and sound on the same Mac stutter «like a chewed tape»):
@@ -180,8 +240,21 @@ def cmd_render(a, film):
     piece = lambda b: a.out if (a.alpha and ext == '.png') else os.path.join(tmp, f'{b:07}{ext if a.alpha else ".mp4"}')
     jobs = [(b, min(b + BLOCK, i1), piece(b), a.crf, f'alpha:{ext}' if a.alpha else 'hw' if hw else 'veryfast' if a.draft else a.preset) for b in range(i0, i1, BLOCK)]
     done = 0
+    if film.audio or any(L['type'] in ('spectrum', 'wave', 'video') for L in film.layers) or getattr(film, 'sound_driven', None):
+        try:                                                   # warm sound cache once before spawning workers (avoids duplicate ffmpeg analysis)
+            from . import sound as _snd
+            for a_ in film.audio:
+                if os.path.exists(a_['src']):
+                    _snd.track(a_['src'])
+            for L_ in film.layers:
+                if L_['type'] == 'video' and os.path.exists(L_['src']):
+                    from .media import probe as _pr
+                    if _pr(L_['src']).get('audio'):
+                        _snd.track(L_['src'])
+        except Exception:
+            pass
     os.environ['PYTHONSAFEPATH'] = '1'               # the workers: no module is ever taken from the current folder (a film's own folder may be a stranger's)
-    with (ThreadPool if a.gpu and a.lite else Pool)(a.jobs, initializer=_init, initargs=(film.path, a.gpu)) as pool:
+    with (ThreadPool if a.gpu and a.lite else Pool)(a.jobs, initializer=_init, initargs=(film.path, a.gpu, a.scale)) as pool:
         for n in pool.imap(_block, jobs):
             done += n
             print(f'\r{done}/{i1 - i0} кадров', end='', file=sys.stderr, flush=True)
@@ -532,9 +605,21 @@ def cmd_depth(a):
 
 def cmd_check(a, film):
     from .check import run, report
-    issues = run(film, strict=a.strict)
+    issues = run(film, strict=a.strict, safe=a.safe, contrast=a.contrast, avoid_faces=a.avoid_faces, pacing=a.pacing)
     print(report(issues))
     return 1 if any(x.level == 'error' for x in issues) else 0
+
+
+def cmd_inspect(a):
+    import json
+    from . import inspect_media as im
+    try:
+        rep = im.inspect_file(a.file, words_path=a.words, min_pause=a.min_pause)
+    except (OSError, ValueError, RuntimeError) as e:
+        print(f'kadr inspect: {e}', file=sys.stderr)
+        return 1
+    print(json.dumps(rep, ensure_ascii=False, indent=2) if a.as_json else im.format_report(rep))
+    return 0
 
 
 def main(argv=None):
@@ -553,6 +638,7 @@ def main(argv=None):
     r.add_argument('--preset', default='medium', help='x264: medium для сдачи; fast на 16 %% дешевле почти без потерь')
     r.add_argument('--hw', action='store_true', help='аппаратный кодер этой машины (на Mac — HEVC, q 85: качество как у x264 medium и ровнее от кадра к кадру, кодирование почти бесплатно, файл вдвое больше); где Kadr такого не знает — x264')
     r.add_argument('--draft', action='store_true', help='черновик: x264 veryfast, кодирование втрое дешевле (PSNR 45,8 против 48)')
+    r.add_argument('--scale', type=float, default=1.0, help='размер кадра: 0.5 — черновик вдвое меньше по стороне (вчетверо меньше пикселей); стороны должны выйти чётными')
     r.add_argument('--gpu', action='store_true', help='пиксели на видеокарте (kadr_core)')
     r.add_argument('--fg', action='store_true', help='обычный приоритет процессора вместо nice 10 (по умолчанию рендер уступает плееру и звуку)')
     r.add_argument('--lite', action='store_true', help='с --gpu: один процесс в 2 потока — на треть меньше памяти, примерно на 20 %% медленнее')
@@ -567,6 +653,10 @@ def main(argv=None):
     c = sub.add_parser('check', help='отчёт о браке')
     c.add_argument('film')
     c.add_argument('--strict', action='store_true', help='судить и слои, нарисованные стилем канала (для автора стиля)')
+    c.add_argument('--safe', choices=['default', 'reels', 'shorts', 'tiktok'], default=None, help='профиль безопасных зон интерфейса (reels / shorts / tiktok)')
+    c.add_argument('--contrast', action='store_true', help='проверить реальный контраст текста к пикселям фона под ним')
+    c.add_argument('--avoid-faces', action='store_true', help='проверить, не перекрывают ли титры и графика живое лицо спикера в кадре')
+    c.add_argument('--pacing', action='store_true', help='проверить ритм: участки мёртвой статики > 6.5 с, мелкий текст и перегруз кадра')
     t = sub.add_parser('srt', help='подписи в .srt (для загрузки на YouTube)')
     t.add_argument('film'); t.add_argument('-o', '--out', default='film.srt')
     sub.add_parser('selftest', help='проверить гарантию «без дрожи» на этой машине')
@@ -618,7 +708,14 @@ def main(argv=None):
     ct.add_argument('clip')
     bt = sub.add_parser('beats', help='пульс музыки: темп и секунда каждого бита (в документе время пишется как beat:5)')
     bt.add_argument('file')
+    ins = sub.add_parser('inspect', help='паспорт исходника для ИИ: палитра реальных цветов сцены, координаты лица/головы/плеч, громкость LUFS, HDR и окна тишины речи')
+    ins.add_argument('file')
+    ins.add_argument('--words', help='JSON таймингов слов (Whisper / Groq) для точного поиска пауз без откусывания согласных')
+    ins.add_argument('--min-pause', type=float, default=0.18, help='минимальная длина паузы тишины, с (по умолчанию 0.18)')
+    ins.add_argument('--json', dest='as_json', action='store_true', help='вывести полный JSON')
     a = p.parse_args(argv)
+    if a.cmd == 'inspect':
+        return cmd_inspect(a)
     if a.cmd == 'beats':
         return cmd_beats(a)
     if a.cmd == 'cuts':
