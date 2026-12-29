@@ -165,12 +165,16 @@ w = [str(i) for i in check.run(film([dict(turning, rotation='=40 * sin(3 * t)')]
 ok('слой, плавно качающийся через ноль градусов, — не рывок', not any('рывок' in x for x in w), (w or ['замечаний нет'])[0][:90])
 w = [str(i) for i in check.run(film([dict(turning, rotation={0: 0, 1: 0, 1.04: 60, 2: 60})]))]
 ok('…а поворот рывком — рывок', any('рывок' in x for x in w), (w or ['—'])[0][:90])
-w = [str(i) for i in check.run(film([dict(id='cam', type='camera', position=[160, 90, -400], zoom=400), dict(id='p', type='solid', color='#00ff00', size=[20, 20], position=[100, 90]),
-                                     dict(id='c', type='solid', color='#ff0000', size=[30, 30], position=[20, 0], parent='p', z=50),
-                                     dict(id='q', type='solid', color='#0000ff', size=[20, 20], position=[200, 90], z=80),
-                                     dict(id='d', type='solid', color='#ff00ff', size=[10, 10], position=[10, 0], parent='q')]))]
-ok('parent вместе с z под камерой не работает — сказано для обоих случаев', any('c:' in x and 'родитель не действует' in x for x in w) and any('d:' in x and 'стоит в глубине' in x for x in w),
-   ' | '.join(x[:58] for x in w if 'родител' in x))
+deep = [dict(id='cam', type='camera', position=[160, 90, -400], zoom=400), dict(id='p', type='solid', color='#00ff00', size=[20, 20], position={0: [100, 90], 1: [160, 90]}),
+        dict(id='c', type='solid', color='#ff0000', size=[30, 30], position=[20, 0], parent='p', z=50),
+        dict(id='q', type='solid', color='#0000ff', size=[20, 20], position=[200, 90], z=80),
+        dict(id='d', type='solid', color='#ff00ff', size=[10, 10], position=[10, 0], parent='q')]
+F_deep = film(deep)
+from kadr.render import bbox
+mid = lambda i_, t_: (lambda b: ((b[0] + b[2]) / 2, (b[1] + b[3]) / 2))(bbox(F_deep, F_deep._by_id[i_], t_))
+k_ = 400 / (400 + 50)
+ok('под камерой ребёнок со своим z идёт за родителем', abs((mid('c', 1)[0] - mid('c', 0)[0]) - 60 * k_) < .6, f"сдвинулся на {mid('c', 1)[0] - mid('c', 0)[0]:.1f} px, родитель на 60")
+ok('…а ребёнок слоя в глубине стоит в той же глубине', abs(mid('d', 0)[0] - (160 + (200 - 160) * 400 / 480)) < .6, f"x = {mid('d', 0)[0]:.1f}")
 
 print('ВСЁ СХОДИТСЯ' if not bad else f'НЕ ПРОШЛИ: {bad}')
 sys.exit(1 if bad else 0)

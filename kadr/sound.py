@@ -268,6 +268,22 @@ def beats_of(F, name=None):
     return tempo, np.array(sorted(out))
 
 
+def peak_offset(path, start=0.0, end=None):
+    """seconds after `start` where the loudest transient hit inside [start, end] of `path` lands (for `peak_at` SFX sync)"""
+    T = track(os.path.abspath(path))
+    i0 = max(0, min(len(T.pcm), int(round(start * SR))))
+    i1 = len(T.pcm) if end is None else max(i0, min(len(T.pcm), int(round(end * SR))))
+    seg = np.asarray(T.pcm[i0:i1], np.float32)
+    if not len(seg):
+        return 0.0
+    # 8 ms energy window finds the true perceptual hit rather than an isolated 1-sample click, then refines to exact peak inside it
+    w = min(len(seg), max(1, int(0.008 * SR)))
+    cs = np.concatenate([[0.0], np.cumsum(seg * seg, dtype=np.float64)])
+    j0 = int(np.argmax(cs[w:] - cs[:-w]))
+    fine = j0 + int(np.argmax(np.abs(seg[j0:j0 + w])))
+    return fine / SR
+
+
 def beat_pos(F, t, name=None):
     """where in the row of beats the moment t is: 5 on the fifth beat, 5.5 halfway to the sixth (before the first — under 1)"""
     cache = F.__dict__.setdefault('_beat_rows', {})

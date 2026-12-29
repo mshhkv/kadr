@@ -43,7 +43,7 @@ def run(film, at, shown, bbox, styled=()):
     fps, N, W, H = film.fps, film.frames, film.W, film.H
     frame = (0.0, 0.0, float(W), float(H))
     by_id = {L['id']: L for L in film.layers}
-    stencils = {L['matte']['src'] for L in film.layers if L.get('matte')}
+    stencils = {m['src'] for L in film.layers for m in L.get('mattes') or ()}
     order = {L['id']: k for k, L in enumerate(film.layers)}
     cache = {}
 
@@ -67,9 +67,9 @@ def run(film, at, shown, bbox, styled=()):
                     b = _inter(b, (m[0], m[1], m[2], m[3]))
                 except Exception:
                     pass
-            mt = q.get('matte')
-            if mt and mt.get('mode') in ('alpha', 'luma') and mt['src'] in by_id:
-                b = _inter(b, box(by_id[mt['src']], i))
+            for mt in q.get('mattes') or ():
+                if mt.get('mode') in ('alpha', 'luma') and mt['src'] in by_id:
+                    b = _inter(b, box(by_id[mt['src']], i))
             q = q.get('parent_layer')
         return b
 

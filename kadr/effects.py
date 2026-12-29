@@ -181,6 +181,8 @@ def print_(rgb, a, p, fx):
         ys, xs = np.mgrid[0:H, 0:W].astype(np.float64)
         uv = ((xs + fx.origin[0]) / fx.scale, (ys + fx.origin[1]) / fx.scale)
     u, v = uv
+    if not (np.isfinite(u).all() and np.isfinite(v).all()):     # a layer at scale 0 (a pop's first key): nothing to print
+        return rgb, a, n
     g = max(0.2, float(p['grain']))
     F = _print_fields(int(p['seed']), g, u, v)
     if F is None:

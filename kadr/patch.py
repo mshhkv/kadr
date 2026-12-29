@@ -105,6 +105,7 @@ def manifest(film, enc=None, i0=0):
     audio = fd.pop('audio', [])
     top['film'] = fd
     ids = {L['id'] for L in film.layers}
+    through = _deps({k: fd.get(k) for k in ('events', 'lights', 'vars')}, ids)      # a lamp fixed to a layer, a collision of two: who listens to them reads those layers
     rows = []
     for L in film.layers:
         raw = L.get('raw') or {}
@@ -112,6 +113,8 @@ def manifest(film, enc=None, i0=0):
         text = json.dumps(raw, default=str, ensure_ascii=False)
         if 'amp(' in text or 'sound' in text:                  # reads the sound: changes when the sound does
             deps.add('~audio')
+        if through and re.search(r'event|light|glass|var\(', text):
+            deps |= through - {L['id']}
         t1 = L['out'] if math.isfinite(L['out']) else film.duration
         rows.append([L['id'], _dig(raw, _files(film, raw)), round(float(L['in']), 4), round(float(min(t1, film.duration)), 4), sorted(deps)])
     return {'v': 1, 'fps': film.fps, 'frames': film.frames, 'i0': i0, 'film': _dig(top, _files(film, top)),

@@ -79,6 +79,21 @@ while true {
         for y in 0..<h { memcpy(base + y * row, f.baseAddress! + y * w * 4, w * 4) }
     }
     CVPixelBufferUnlockBaseAddress(pb, [])
+    if args[3] == "faces" {
+        try? VNImageRequestHandler(cvPixelBuffer: pb, options: [:]).perform([faces])
+        if let f = faces.results?.max(by: { $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height }) {
+            let b = f.boundingBox
+            let fx = Double(b.minX) * Double(w), fw = Double(b.width) * Double(w)
+            let fy = (1 - Double(b.maxY)) * Double(h), fh = Double(b.height) * Double(h)
+            cover += (fw * fh) / max(1.0, Double(w * h))
+            print(String(format: "%.1f %.1f %.1f %.1f", fx, fy, fw, fh))
+        } else {
+            empty += 1
+            print("-1.0 -1.0 -1.0 -1.0")
+        }
+        n += 1
+        continue
+    }
     if args[3] == "pose" {
         let req = VNDetectHumanBodyPoseRequest()
         try? VNImageRequestHandler(cvPixelBuffer: pb, options: [:]).perform([req])

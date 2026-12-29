@@ -155,11 +155,23 @@ def sheet(film: str, every: float = 1.0, at: list[str] | None = None, start: str
 
 @mcp.tool()
 @on_gpu
-def check(film: str, strict: bool = False) -> str:
-    """The defect report of the document (kadr check): what will look wrong, by time and layer — no rendering."""
+def check(film: str, strict: bool = False, safe: str = '', contrast: bool = False, avoid_faces: bool = False, pacing: bool = False) -> str:
+    """The defect report of the document (kadr check): what will look wrong, by time and layer. `safe`: '' | 'reels' | 'shorts' | 'tiktok'
+    (checks vertical social-UI safe zones + pixel contrast + pacing); `contrast`: verify real pixel contrast of text over its background;
+    `avoid_faces`: warn when titles or graphics overlap a visible speaker's face; `pacing`: flag >6.5s dead static stretches & micro-text."""
     from .check import run, report
     f, _ = _film(film)
-    return report(run(f, strict=strict))
+    return report(run(f, strict=strict, safe=(safe or None), contrast=contrast, avoid_faces=avoid_faces, pacing=pacing))
+
+
+@mcp.tool()
+def inspect(file: str, words: str = '', min_pause: float = 0.18, as_json: bool = False) -> str:
+    """Sensor passport of a raw video clip or photo before editing: real scene colour palette + saturated accent (#rrggbb & WCAG contrast),
+    person/face/head/shoulders pixel coordinates, HDR transfer warning, audio LUFS/peak, and safe RMS silence pauses."""
+    import json
+    from . import inspect_media as im
+    rep = im.inspect_file(file, words_path=(words or None), min_pause=min_pause)
+    return json.dumps(rep, ensure_ascii=False, indent=2) if as_json else im.format_report(rep)
 
 
 @mcp.tool()
@@ -176,9 +188,9 @@ def info(film: str) -> str:
 
 @mcp.tool()
 def render(film: str, out: str, hw: bool = False, draft: bool = False, start: str = '', end: str = '', alpha: bool = False,
-           patch: str = '', was: str = '', remix: bool = False) -> str:
+           patch: str = '', was: str = '', remix: bool = False, scale: float = 1.0) -> str:
     """The whole film (or start..end) to an mp4 in the background — kadr render --gpu. hw: this machine's hardware encoder (the Mac's HEVC:
-    as good as x264 medium, almost no CPU, twice the file; x264 where Kadr knows none); draft: x264 veryfast. alpha: with transparency, for laying
+    as good as x264 medium, almost no CPU, twice the file; x264 where Kadr knows none); draft: x264 veryfast; scale 0.5: half the size, a quarter of the pixels — a quick look at start..end with its sound. alpha: with transparency, for laying
     over other footage in an editor — the film's `background` is left out, out must be .mov (ProRes 4444), .webm (VP9)
     or a folder pattern dir/%05d.png. Returns a job id for render_status.
     patch: a finished render of this film — only the frames that changed since are drawn again and put into it (a picture
@@ -188,7 +200,7 @@ def render(film: str, out: str, hw: bool = False, draft: bool = False, start: st
     redrawn and checks the joints, the frame count and that the rest is the old file packet for packet."""
     film = os.path.abspath(os.path.expanduser(film))
     out = _out(out, ('.mp4', '.mov', '.webm', '.png'))
-    cmd = [sys.executable, '-m', 'kadr', 'render', film, '-o', out, '--gpu'] + (['--hw'] if hw else []) + (['--draft'] if draft else [])
+    cmd = [sys.executable, '-m', 'kadr', 'render', film, '-o', out, '--gpu'] + (['--hw'] if hw else []) + (['--draft'] if draft else []) + (['--scale', str(scale)] if scale != 1 else [])
     cmd += (['--from', start] if start else []) + (['--to', end] if end else []) + (['--alpha'] if alpha else [])
     if patch:
         cmd += ['--patch', os.path.abspath(os.path.expanduser(patch))] + (['--was', os.path.abspath(os.path.expanduser(was))] if was else []) + (['--remix'] if remix else [])

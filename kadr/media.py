@@ -3,6 +3,14 @@ import functools, json, math, queue, subprocess, threading
 import numpy as np
 
 
+@functools.lru_cache(1)
+def can_tonemap():
+    """does this machine's ffmpeg have the filters that turn HDR footage into SDR (zscale, tonemap)?"""
+    r = subprocess.run(['ffmpeg', '-hide_banner', '-filters'], capture_output=True, text=True, encoding='utf-8', errors='replace')
+    txt = r.stdout or ''
+    return (' zscale ' in txt) and (' tonemap ' in txt)
+
+
 @functools.lru_cache(None)
 def probe(path):
     r = subprocess.run(['ffprobe', '-v', 'error', '-protocol_whitelist', 'file,pipe', '-show_streams', '-show_format', '-of', 'json', path], capture_output=True, text=True, encoding='utf-8', errors='replace')
@@ -22,8 +30,12 @@ def probe(path):
     turn = next((float(sd['rotation']) for sd in v.get('side_data_list') or [] if 'rotation' in sd), float((v.get('tags') or {}).get('rotate', 0) or 0))
     if round(abs(turn)) % 180 == 90:
         w, h = h, w
+    trc = (v.get('color_transfer') or '').lower()
+    prm = (v.get('color_primaries') or '').lower()
+    csp = (v.get('color_space') or '').lower()
     return dict(w=w, h=h, fps=num / den, rate=rate, duration=dur,
-                audio=any(s['codec_type'] == 'audio' for s in d.get('streams', [])))
+                audio=any(s['codec_type'] == 'audio' for s in d.get('streams', [])),
+                color_transfer=trc, color_primaries=prm, color_space=csp, hdr=trc in ('arib-std-b67', 'smpte2084', 'smpte428'))
 
 
 def cfr(path):
@@ -35,26 +47,39 @@ def cfr(path):
     return f"fps={probe(path)['rate']}:round=near"
 
 
-def cfr_args(path):
+def cfr_args(path, first=None):
     # with -copyts the fps filter keeps the source's own clock, so after a seek the first frame out is the one on the
     # grid point n/fps — an output `-r` restarted the clock at the seek and doubled the first frame (one frame late)
-    return ['-copyts', '-vf', cfr(path), '-fps_mode', 'passthrough']
+    return ['-copyts', '-vf', (first + ',' if first else '') + cfr(path), '-fps_mode', 'passthrough']
 
 
 class VideoReader:
     """Frame shown at source time t = frame floor(t·fps). Reads forward without re-seeking; seeks (frame-exact) only when asked to jump."""
 
-    def __init__(self, path):
+    def __init__(self, path, tonemap=False):
         self.path = path
+        self.tonemap = tonemap
         p = probe(path)
         self.w, self.h, self.fps = p['w'], p['h'], p['fps']
         self.last = max(0, int(p['duration'] * self.fps) - 1)
+        self._vf = None
+        do_tm = (tonemap is True) or (tonemap == 'auto' and p.get('hdr', False))
+        if do_tm and can_tonemap():
+            tin = p['color_transfer'] if p.get('color_transfer') in ('arib-std-b67', 'smpte2084') else 'arib-std-b67'
+            pin = 'bt2020' if '2020' in (p.get('color_primaries') or 'bt2020') else 'bt2020'
+            min_ = 'bt2020nc' if '2020' in (p.get('color_space') or 'bt2020nc') else 'bt2020nc'
+            self._vf = (f'zscale=tin={tin}:pin={pin}:min={min_}:t=linear:npl=100,format=gbrpf32le,'
+                        f'zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709,format=rgb24')
         self.proc, self.next, self.frame, self.idx = None, None, None, None
+        # the last few frames read, by index: motion-blur samples ask for the frame just before the one shown, and a step
+        # back used to restart ffmpeg (a feed scrolling under motion blur: 48 new decoders in 41 frames, 6 of 11.6 s waiting)
+        self.recent = {}
 
     def _start(self, n):
         self.close()
+        self.recent = {}
         ss = max(0.0, (n - 0.5) / self.fps)                  # frames with pts ≥ ss → the first one out is frame n
-        self.proc = subprocess.Popen(['ffmpeg', '-v', 'error', '-ss', f'{ss:.6f}', '-protocol_whitelist', 'file,pipe', '-i', self.path, '-an', *cfr_args(self.path), '-f', 'rawvideo',
+        self.proc = subprocess.Popen(['ffmpeg', '-v', 'error', '-ss', f'{ss:.6f}', '-protocol_whitelist', 'file,pipe', '-i', self.path, '-an', *cfr_args(self.path, self._vf), '-f', 'rawvideo',
                                       '-pix_fmt', 'rgb24', '-'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                      bufsize=self.w * self.h * 3 * 2)
         self.next = n
@@ -87,6 +112,8 @@ class VideoReader:
         n = min(self.last, max(0, int(math.floor(t * self.fps + 1e-4))))
         if self.idx == n:
             return self.frame
+        if n in self.recent:                                 # a step back within the frames just read: no re-seek
+            return self.recent[n]
         if self.proc is None or n < self.next or n > self.next + 2 * self.fps:
             self._start(n)
         f = self.frame
@@ -95,6 +122,9 @@ class VideoReader:
             if g is None:                                     # ran out early (duration rounding): hold the last frame
                 break
             f = g
+            self.recent[self.next - 1] = g
+            if len(self.recent) > max(1, min(BACK, BACK_BYTES // (self.w * self.h * 3))):
+                del self.recent[min(self.recent)]
         self.frame, self.idx = f, n
         return f
 
@@ -127,6 +157,8 @@ class VideoReader:
             self.proc = None
 
 
+BACK = 4                # frames read kept for a step back (motion-blur samples just before the frame shown);
+BACK_BYTES = 50 << 20   # fewer of large ones: two of a 4K clip
 AHEAD = 2               # decoded frames waiting per open clip (6 MB each at 1080p, 25 MB at 4K)
 
 _local = threading.local()   # each render thread its own decoders: two threads in one clip would seek each other back
@@ -140,11 +172,12 @@ def _readers():
     return d
 
 
-def reader(path):
+def reader(path, tonemap=False):
     """the reader of a clip, most recently used last; the oldest is closed once more than OPEN are open"""
     rs = _readers()
-    r = rs.pop(path, None) or VideoReader(path)
-    rs[path] = r
+    key = (path, tonemap)
+    r = rs.pop(key, None) or VideoReader(path, tonemap=tonemap)
+    rs[key] = r
     while len(rs) > OPEN:
         rs.pop(next(iter(rs))).close()
     return r

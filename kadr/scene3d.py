@@ -334,7 +334,7 @@ def soft_dot(n=128):
 
 
 NODE = {'id', 'shape', 'size', 'radius', 'height', 'position', 'rotation', 'scale', 'visible', 'children', 'color', 'roughness', 'metal', 'clearcoat', 'clearcoat_roughness',
-        'emissive', 'glow', 'opacity', 'cast', 'receive', 'unlit', 'sides', 'map', 'tile', 'alpha', 'env',
+        'emissive', 'glow', 'opacity', 'cast', 'receive', 'shadow_catcher', 'shadow_opacity', 'unlit', 'sides', 'map', 'tile', 'alpha', 'env',
         'segments', 'profile', 'tube', 'relief',
         'text', 'font', 'weight', 'depth', 'bevel', 'bevel_steps', 'd', 'align', 'tracking', 'line_height',
         'src', 'origin', 'animation', 'loop', 'speed'}
@@ -598,12 +598,25 @@ def parse(F, d, where, base=None):
                 em = n.get('emissive')
                 # alpha: the picture's own transparency counts (a sticker, a sign cut out of its sheet); env: how much of
                 # the surroundings the body takes (1 — as they are; a table that should not mirror the lamps: .04)
-                mats.append(dict(id=len(mats), name=node['name'], kind='basic' if n.get('unlit') else 'standard', color=col(n.get('color'), '#ffffff' if n.get('map') else '#cccccc'), roughness=float(n.get('roughness', .6)),
-                                 metalness=float(n.get('metal', 0)), emissive=col(em, '#000000') if em is not None else [0, 0, 0], emissiveIntensity=float(n.get('glow', 1 if em is not None else 0)),
-                                 opacity=float(n.get('opacity', 1)), transparent=float(n.get('opacity', 1)) < 1 or bool(n.get('alpha')), side=2 if (n.get('sides') == 2 or sh == 'plane') else 0, map=picture(n),
-                                 envMapIntensity=float(n.get('env', 1)),
-                                 clearcoat=float(n.get('clearcoat', 0)), clearcoatRoughness=float(n.get('clearcoat_roughness', 0)), additive=False, depthWrite=float(n.get('opacity', 1)) >= 1, depthTest=True))
-                node.update(kind='Mesh', geo=len(meshes) - 1, mat=len(mats) - 1, cast=bool(n.get('cast', True)), receive=bool(n.get('receive', True)))
+                is_catcher = bool(n.get('shadow_catcher', False))
+                sh_op = max(0.0, min(1.0, float(n.get('shadow_opacity', 0.7))))
+                mats.append(dict(id=len(mats), name=node['name'], kind='standard' if is_catcher else ('basic' if n.get('unlit') else 'standard'),
+                                 color=[1.0, 1.0, 1.0] if is_catcher else col(n.get('color'), '#ffffff' if n.get('map') else '#cccccc'),
+                                 roughness=1.0 if is_catcher else float(n.get('roughness', .6)),
+                                 metalness=0.0 if is_catcher else float(n.get('metal', 0)),
+                                 emissive=[0, 0, 0] if (is_catcher or em is None) else col(em, '#000000'),
+                                 emissiveIntensity=0.0 if is_catcher else float(n.get('glow', 1 if em is not None else 0)),
+                                 opacity=1.0 if is_catcher else float(n.get('opacity', 1)),
+                                 transparent=False if is_catcher else (float(n.get('opacity', 1)) < 1 or bool(n.get('alpha'))),
+                                 side=2 if (n.get('sides') == 2 or sh == 'plane') else 0, map=-1 if is_catcher else picture(n),
+                                 envMapIntensity=0.0 if is_catcher else float(n.get('env', 1)),
+                                 clearcoat=0.0 if is_catcher else float(n.get('clearcoat', 0)),
+                                 clearcoatRoughness=float(n.get('clearcoat_roughness', 0)), additive=False,
+                                 depthWrite=True if is_catcher else (float(n.get('opacity', 1)) >= 1), depthTest=True))
+                node.update(kind='Mesh', geo=len(meshes) - 1, mat=len(mats) - 1,
+                            cast=False if is_catcher else bool(n.get('cast', True)),
+                            receive=True if is_catcher else bool(n.get('receive', True)),
+                            catcher=is_catcher, shadow_opacity=sh_op)
             walk(n.get('children'), i)
     walk(d.get('nodes'), -1)
     lights, lprops = [], []
@@ -853,6 +866,34 @@ class Scene:
                 cam[s_, 8] = cam_over['focus'].at(ts_) if cam_over['focus'] is not None else float(np.linalg.norm(pos - at))
         elif self.clip is None and self.made is None:
             raise ValueError('у сцены из файла нет ни записи движений (clip), ни камеры: задайте camera: {position, look_at, fov}')
+        if flags.get('lights') is None and flags.get('film_lights'):                         # shared `film.lights` projected into the 3D scene camera space
+            fl_fn = flags['film_lights']
+            for s_, ts_ in enumerate(ts):
+                pos_c, at_c, fov_c = cam[s_, :3], cam[s_, 3:6], float(cam[s_, 6] or 35.0)
+                cw_c = look_at(pos_c, at_c)
+                dist_c = max(1.0, float(np.linalg.norm(pos_c - at_c)))
+                half_h = dist_c * math.tan(math.radians(fov_c) * 0.5)
+                half_w = half_h * (w / max(h, 1))
+                for info in fl_fn(ts_):
+                    if info['intensity'] <= 1e-5:
+                        continue
+                    if info['pos3d'] is not None:
+                        p3 = list(info['pos3d'])
+                    else:
+                        bx0, by0, bw_s, bh_s = info.get('layer_box') or (0.0, 0.0, float(info['film_size'][0]), float(info['film_size'][1]))
+                        nx = ((info['xy'][0] - bx0) / max(bw_s, 1.0)) * 2.0 - 1.0
+                        ny = 1.0 - ((info['xy'][1] - by0) / max(bh_s, 1.0)) * 2.0
+                        px_to_world = (2.0 * half_h) / max(bh_s, 1.0)
+                        z_off = max(info['z'] * px_to_world, dist_c * 0.42)
+                        p_world = np.asarray(at_c, float) + cw_c[:3, 0] * (nx * half_w) + cw_c[:3, 1] * (ny * half_h) + cw_c[:3, 2] * z_off
+                        p3 = [float(p_world[0]), float(p_world[1]), float(p_world[2])]
+                    bh_ref = (info.get('layer_box') or (0, 0, 0, info['film_size'][1]))[3]
+                    r_world = max(dist_c * 2.0, info['radius'] * ((2.0 * half_h) / max(bh_ref, 1.0)) * 2.0)
+                    lights[s_].append({
+                        'kind': 'PointLight', 'name': info['name'], 'pos': p3,
+                        'color': srgb(info['color']).tolist(), 'intensity': float(info['intensity']) * (dist_c * 0.35) ** 2,
+                        'distance': float(max(0.0, r_world)), 'decay': 2.0,
+                    })
         local = trs(P, Q, Sc)                                  # (S, N, 4, 4)
         world = np.zeros_like(local)
         seen = vis.copy()
@@ -867,7 +908,8 @@ class Scene:
             flags['probe'].update(world=world[0].copy(), seen=seen[0].copy())
         aspect = w / h
         e = J['env']
-        has_env = e is not None and not flags.get('noenv')
+        catcher_only = bool(flags.get('catcher_only'))
+        has_env = e is not None and not flags.get('noenv') and not catcher_only
         G = np.zeros((S, 288), np.float32)
         mats = np.zeros((max(1, len(J['mats'])), 20), np.float32)
         for k, m in enumerate(J['mats']):
@@ -955,12 +997,15 @@ class Scene:
                 n = self.nodes[nid]
                 if not seen[s, nid] or not det[k]:
                     continue
+                is_cat = bool(n.get('catcher'))
                 m = J['mats'][n['mat']]
                 iu[k, 32:36] = [n['mat'], 1 if n['receive'] else 0, 0, 0]
                 sprite = n['kind'] == 'Sprite'
                 geo = self.quad if sprite else n['geo']
-                if n['cast'] and not sprite:
+                if n['cast'] and not sprite and not is_cat:
                     draws.append((s, 0, 1 if m['side'] == 2 else 0, geo, s * nd + k, 0))
+                if catcher_only != is_cat:
+                    continue
                 key = (1 if m['side'] == 2 else 0) | (0 if m['depthWrite'] else 2) | ((2 if m['additive'] else 1) << 2 if m['transparent'] else 0) | (16 if sprite else 0)
                 row = (s, 1, key, geo, s * nd + k, n['mat'] + 1)       # its material's set of pictures
                 if m['transparent']:
@@ -969,9 +1014,11 @@ class Scene:
                 else:
                     draws.append(row)
             draws += [r for _, _, r in sorted(later)]             # the see-through ones last, the farthest first
-        vg = K['vignette']
-        lk = [w, h, K['exposure'], 0.0 if flags.get('nobloom') else K['bloom'], *K['tint'], K['aces'], *vg, 0.0 if flags.get('nograin') else K['grain'],
-              float(int(round(t * fps)) % 97), K.get('glow_from', 1.0), 1.0 if K.get('raw') else 0.0]
+        vg = [0.42, 0.86, 0.0] if catcher_only else K['vignette']
+        lk = [w, h, 1.0 if catcher_only else K['exposure'], 0.0 if (flags.get('nobloom') or catcher_only) else K['bloom'],
+              *(K['tint'] if not catcher_only else [1.0, 1.0, 1.0]), K['aces'], *vg,
+              0.0 if (flags.get('nograin') or catcher_only) else K['grain'],
+              float(int(round(t * fps)) % 97), K.get('glow_from', 1.0), 1.0 if (K.get('raw') or catcher_only) else 0.0]
         return G, insts, mats, np.array(draws, np.uint32).reshape(-1, 6), lk
 
     def render(self, t, w, h, fps, **kw):
@@ -993,8 +1040,89 @@ def layer_scene(L):
     return load(L['src'], L.get('clip'), os.path.getmtime(L['src']))
 
 
-def picture(L, t, fps, scale=1.0):
-    """the layer's picture at scene time t → (h, w, 4) float32: colour 0..255, alpha 0..1"""
+def _camera_focus_dist(sc, L, t):
+    co = L.get('cam_over')
+    if co and co.get('position') is not None and co.get('look_at') is not None:
+        pos = np.asarray(co['position'].at(t), float)
+        at = np.asarray(co['look_at'].at(t), float)
+        return float(np.linalg.norm(pos - at))
+    if sc.made is not None:
+        c = sc.made['cam']
+        pos = np.asarray(c['position'].at(t), float)
+        at = np.asarray(c['look_at'].at(t), float)
+        return float(np.linalg.norm(pos - at))
+    return 100.0
+
+
+def picture(L, t, fps, scale=1.0, occlude_alpha=None):
+    """the layer's picture at scene time t → (h, w, 4) float32: colour 0..255 (premultiplied), alpha 0..1"""
     w, h = (max(2, int(round(v * scale))) for v in L['psize'])
-    return layer_scene(L).render(t, w, h, fps, samples=L.get('samples'), look=L.get('look'), over=L.get('over'), cam_over=L.get('cam_over'), cuts=L.get('cuts'),
-                                 lit=L.get('lit'), mts=L.get('mts')).download()
+    fl_cb = None
+    ufl = L.get('use_film_lights')
+    F = L.get('parent')
+    if ufl and F is not None:
+        names = ufl if isinstance(ufl, tuple) else tuple(F.all_light_names())
+        if names:
+            from .render import bbox
+            def _fl_cb(ts_, _F=F, _L=L, _ns=names):
+                bb = bbox(_F, _L, ts_)
+                lbox = (bb[0], bb[1], max(1.0, bb[2] - bb[0]), max(1.0, bb[3] - bb[1])) if bb is not None else None
+                out_l = []
+                for nm in _ns:
+                    inf = _F.eval_light(nm, ts_)
+                    if inf is not None:
+                        if lbox is not None:
+                            inf = {**inf, 'layer_box': lbox}
+                        out_l.append(inf)
+                return out_l
+            fl_cb = _fl_cb
+
+    sc = layer_scene(L)
+    base_flags = {'film_lights': fl_cb} if fl_cb else {}
+    catchers = [n for n in sc.nodes if n.get('catcher')]
+
+    def _draw_pass(extra_flags=None, smp=None):
+        fl = {**base_flags, **(extra_flags or {})}
+        return sc.render(t, w, h, fps, samples=smp if smp is not None else L.get('samples'),
+                         look=L.get('look'), over=L.get('over'), cam_over=L.get('cam_over'),
+                         cuts=L.get('cuts'), lit=L.get('lit'), mts=L.get('mts'),
+                         flags=fl if fl else None).download()
+
+    def _with_catcher(beauty, clip_pair=None):
+        if not catchers:
+            return beauty
+        sh_op = max(float(n.get('shadow_opacity', 0.7)) for n in catchers)
+        if sh_op <= 1e-4:
+            return beauty
+        cf = {'catcher_only': True}
+        if clip_pair is not None:
+            cf['clip'] = clip_pair
+        sh_w = _draw_pass(cf, smp=min(int(L.get('samples') or 8), 8))
+        sh_0 = _draw_pass({**cf, 'noshadow': True, 'still': True}, smp=1)
+        lw = sh_w[..., :3].mean(-1)
+        l0 = sh_0[..., :3].mean(-1)
+        valid = (sh_0[..., 3] > 1e-3) & (l0 > 0.25)
+        dark = np.where(valid, np.clip(1.0 - lw / np.maximum(l0, 1e-3), 0.0, 1.0) * sh_w[..., 3] * sh_op, 0.0).astype(np.float32)
+        if not (dark > 1e-4).any():
+            return beauty
+        out = beauty.copy()
+        out[..., 3] = np.clip(beauty[..., 3] + dark * (1.0 - beauty[..., 3]), 0.0, 1.0)
+        return out
+
+    if occlude_alpha is not None and L.get('occlude_by') is not None:
+        near = float(sc.J['camera'].get('near', 1.0))
+        far = float(sc.J['camera'].get('far', 5000.0))
+        d_off = float(L['occlude_by'].get('depth', 0.0))
+        d_split = min(far - 0.1, max(near + 0.05, _camera_focus_dist(sc, L, t) - d_off))
+        back = _with_catcher(_draw_pass({'clip': (d_split, far)}), (d_split, far))
+        front = _with_catcher(_draw_pass({'clip': (near, d_split)}), (near, d_split))
+        keep = (1.0 - np.clip(occlude_alpha, 0.0, 1.0)).astype(np.float32)
+        back[..., :3] *= keep[..., None]
+        back[..., 3] *= keep
+        fa = front[..., 3:4]
+        out = np.empty_like(front)
+        out[..., :3] = front[..., :3] + back[..., :3] * (1.0 - fa)
+        out[..., 3:4] = fa + back[..., 3:4] * (1.0 - fa)
+        return out
+
+    return _with_catcher(_draw_pass())

@@ -109,6 +109,19 @@ ok('после kadr trust тот же фильм читает всё и подк
 os.remove(MARK)
 ok('фильм, собранный в коде, — своего автора: читает где угодно', not said(img(os.path.join(secret, 'photo.png')))[0])
 
+# ---- 4b. functions that take a property by its NAME (follow): the string is held to the same list as `.name` in a formula
+def asked(expr):
+    try:
+        f_ = Film(data={'film': BASE, 'layers': [dict(id='a', type='solid', color='#ff0000', size=[8, 8], position=[8, 8]),
+                                                 dict(id='b', type='solid', color='#00ff00', size=[8, 8], position=[8, 8], opacity=expr)]})
+        f_._by_id['b']['opacity'].at(0.0)
+        return ''
+    except Exception as e:
+        return str(e) or type(e).__name__
+for prop in ('_film', '__class__', '__dict__', '__setattr__', '_L'):
+    ok(f'follow не отдаёт формуле внутренности: {prop}', 'нет свойства' in asked(f'=follow("a", 0, 0, "{prop}")') and 'нет свойства' in asked(f'=follow("a", 0.1, 0, "{prop}")'))
+ok('…а обычное свойство отдаёт', asked('=follow("a", 0.1, 0, "opacity")') == '', asked('=follow("a", 0.1, 0, "opacity")'))
+
 # ---- 5. a model's files stay beside the model
 from kadr import gltf
 import json

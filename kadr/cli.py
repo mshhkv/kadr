@@ -73,15 +73,17 @@ def default_jobs():
 _tl = threading.local()
 
 
-def _init(path, gpu=False):
+def _init(path, gpu=False, k=1.0):
     """a worker's renderer: per process (CPU engine) or per thread (GPU engine: the threads of one process share the
-    GPU, its buffer pool and the libraries; one prepares its frame while another waits for the GPU)"""
+    GPU, its buffer pool and the libraries; one prepares its frame while another waits for the GPU). k: the frame's
+    scale (render --scale: a draft at half size draws a quarter of the pixels)"""
     global _film
+    k = 1 if k == 1 else k                         # an int at full size: the renderer's sizes stay ints, as before --scale
     if gpu:                                        # the pixel work on the GPU (kadr_core, Rust + wgpu)
         from .gpu import GpuRenderer
-        _tl.film = GpuRenderer(Film(path))
+        _tl.film = GpuRenderer(Film(path), k)
     else:
-        _film = Renderer(Film(path))
+        _film = Renderer(Film(path), k)
 
 
 def _worker_film():
@@ -153,7 +155,7 @@ def _block(job):
             for i in range(i0, i1):
                 Image.fromarray(_rgba(film, i / f.fps + SAMPLE), 'RGBA').save(out % i)
             return i1 - i0
-        ff = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', f'{f.W}x{f.H}', '-r', f'{f.fps:g}', '-i', '-', *ALPHA[kind], out], stdin=subprocess.PIPE)
+        ff = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', f'{film.W}x{film.H}', '-r', f'{f.fps:g}', '-i', '-', *ALPHA[kind], out], stdin=subprocess.PIPE)
         if hasattr(film, 'frame_rgba_start'):      # frame i is drawn on the GPU while the CPU prepares frame i + 1
             feed, back = _Feed(ff.stdin), None    # and ffmpeg encodes the frames before them
             for i in range(i0, i1):
@@ -173,7 +175,7 @@ def _block(job):
         close_all()
         return i1 - i0
     gpu = hasattr(film, 'frame_start')
-    ff = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba' if gpu else 'rgb24', '-s', f'{f.W}x{f.H}', '-r', f'{f.fps:g}',
+    ff = subprocess.Popen(['ffmpeg', '-y', '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'rgba' if gpu else 'rgb24', '-s', f'{film.W}x{film.H}', '-r', f'{f.fps:g}',
                            '-i', '-', *(hw_encoder()[0] if preset == 'hw' else ['-c:v', 'libx264', '-crf', str(crf), '-preset', preset]), '-bf', '0',
                            # RGB → YUV by the HD matrix, and say so in the file: ffmpeg's default is the SD matrix (BT.601) with no tag, and
                            # every player takes an untagged 1080p file for BT.709 — reds and greens came out a little off on a phone
@@ -204,7 +206,7 @@ def render_jobs(a, film, jobs, total):
     """the pieces `jobs` drawn and encoded by a pool of workers (processes; with --gpu --lite threads of one)"""
     done = 0
     os.environ['PYTHONSAFEPATH'] = '1'               # the workers: no module is ever taken from the current folder (a film's own folder may be a stranger's)
-    with (ThreadPool if a.gpu and a.lite else Pool)(a.jobs, initializer=_init, initargs=(film.path, a.gpu)) as pool:
+    with (ThreadPool if a.gpu and a.lite else Pool)(a.jobs, initializer=_init, initargs=(film.path, a.gpu, getattr(a, 'scale', 1.0))) as pool:
         for n in pool.imap(_block, jobs):
             done += n
             print(f'\r{done}/{total} кадров', end='', file=sys.stderr, flush=True)
@@ -212,6 +214,9 @@ def render_jobs(a, film, jobs, total):
 
 def cmd_render(a, film):
     from .audio import mix, SR, LIMITER
+    if getattr(a, 'patch', None) and a.scale != 1.0:
+        print('kadr render --patch перерисовывает кадры готового файла в его размере: --scale с ним не нужен', file=sys.stderr)
+        return 1
     if getattr(a, 'patch', None):                  # only the frames that changed, put into the finished file (kadr/patch.py)
         if not a.fg:
             try:
@@ -224,6 +229,11 @@ def cmd_render(a, film):
     if a.hw and not a.alpha and hw is None:                    # none: x264, said aloud
         print('kadr render --hw: аппаратного кодера, который Kadr знает, на этой машине нет — кодирую x264 (как добавить кодер своей видеокарты: AGENTS.md, «Windows and Linux»)',
               file=sys.stderr)
+    if a.scale != 1.0:
+        sw, sh = int(film.W * a.scale), int(film.H * a.scale)
+        if a.scale <= 0 or a.scale > 1 or sw % 2 or sh % 2:
+            print(f'kadr render --scale {a.scale:g}: кадр выйдет {sw}×{sh} — нужен масштаб от 0 до 1 с чётными сторонами (0.5 для 1080×1920 → 540×960)', file=sys.stderr)
+            return 1
     t0 = time.time()
     if not a.fg:
         # polite by default (15.11.2026: a render made video and sound on the same Mac stutter «like a chewed tape»):
@@ -602,9 +612,21 @@ def cmd_depth(a):
 
 def cmd_check(a, film):
     from .check import run, report
-    issues = run(film, strict=a.strict)
+    issues = run(film, strict=a.strict, safe=a.safe, contrast=a.contrast, avoid_faces=a.avoid_faces, pacing=a.pacing)
     print(report(issues))
     return 1 if any(x.level == 'error' for x in issues) else 0
+
+
+def cmd_inspect(a):
+    import json
+    from . import inspect_media as im
+    try:
+        rep = im.inspect_file(a.file, words_path=a.words, min_pause=a.min_pause)
+    except (OSError, ValueError, RuntimeError) as e:
+        print(f'kadr inspect: {e}', file=sys.stderr)
+        return 1
+    print(json.dumps(rep, ensure_ascii=False, indent=2) if a.as_json else im.format_report(rep))
+    return 0
 
 
 def main(argv=None):
@@ -623,6 +645,7 @@ def main(argv=None):
     r.add_argument('--preset', default='medium', help='x264: medium для сдачи; fast на 16 %% дешевле почти без потерь')
     r.add_argument('--hw', action='store_true', help='аппаратный кодер этой машины (на Mac — HEVC, q 85: качество как у x264 medium и ровнее от кадра к кадру, кодирование почти бесплатно, файл вдвое больше); где Kadr такого не знает — x264')
     r.add_argument('--draft', action='store_true', help='черновик: x264 veryfast, кодирование втрое дешевле (PSNR 45,8 против 48)')
+    r.add_argument('--scale', type=float, default=1.0, help='размер кадра: 0.5 — черновик вдвое меньше по стороне (вчетверо меньше пикселей); стороны должны выйти чётными')
     r.add_argument('--gpu', action='store_true', help='пиксели на видеокарте (kadr_core)')
     r.add_argument('--fg', action='store_true', help='обычный приоритет процессора вместо nice 10 (по умолчанию рендер уступает плееру и звуку)')
     r.add_argument('--lite', action='store_true', help='с --gpu: один процесс в 2 потока — на треть меньше памяти, примерно на 20 %% медленнее')
@@ -641,6 +664,10 @@ def main(argv=None):
     c = sub.add_parser('check', help='отчёт о браке')
     c.add_argument('film')
     c.add_argument('--strict', action='store_true', help='судить и слои, нарисованные стилем канала (для автора стиля)')
+    c.add_argument('--safe', choices=['default', 'reels', 'shorts', 'tiktok'], default=None, help='профиль безопасных зон интерфейса (reels / shorts / tiktok)')
+    c.add_argument('--contrast', action='store_true', help='проверить реальный контраст текста к пикселям фона под ним')
+    c.add_argument('--avoid-faces', action='store_true', help='проверить, не перекрывают ли титры и графика живое лицо спикера в кадре')
+    c.add_argument('--pacing', action='store_true', help='проверить ритм: участки мёртвой статики > 6.5 с, мелкий текст и перегруз кадра')
     t = sub.add_parser('srt', help='подписи в .srt (для загрузки на YouTube)')
     t.add_argument('film'); t.add_argument('-o', '--out', default='film.srt')
     sub.add_parser('selftest', help='проверить гарантию «без дрожи» на этой машине')
@@ -692,7 +719,14 @@ def main(argv=None):
     ct.add_argument('clip')
     bt = sub.add_parser('beats', help='пульс музыки: темп и секунда каждого бита (в документе время пишется как beat:5)')
     bt.add_argument('file')
+    ins = sub.add_parser('inspect', help='паспорт исходника для ИИ: палитра реальных цветов сцены, координаты лица/головы/плеч, громкость LUFS, HDR и окна тишины речи')
+    ins.add_argument('file')
+    ins.add_argument('--words', help='JSON таймингов слов (Whisper / Groq) для точного поиска пауз без откусывания согласных')
+    ins.add_argument('--min-pause', type=float, default=0.18, help='минимальная длина паузы тишины, с (по умолчанию 0.18)')
+    ins.add_argument('--json', dest='as_json', action='store_true', help='вывести полный JSON')
     a = p.parse_args(argv)
+    if a.cmd == 'inspect':
+        return cmd_inspect(a)
     if a.cmd == 'beats':
         return cmd_beats(a)
     if a.cmd == 'cuts':
