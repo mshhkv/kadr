@@ -3,7 +3,7 @@ same name, like a detail blurred over), and the film is corrected by redrawing o
 The patched file must be the whole new render byte for byte — the copied part packet for packet the old file, the
 redrawn part what a whole render makes — with as many frames at the same times, the old sound as it was; a window
 named too small is caught; a change of the whole film is refused. python tests/ae/test_patch.py"""
-import json, os, shutil, subprocess, sys, tempfile, time
+import hashlib, json, os, shutil, subprocess, sys, tempfile, time
 import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.join(HERE, '..', '..')
@@ -42,7 +42,7 @@ DOC = {'film': {'size': [320, 180], 'fps': FPS, 'duration': DUR, 'background': '
            # what it kept from the blocks before must not change a block (it did: up to 24 of 255)
            dict(id='rig', type='group', position='=[160 + wiggle(0.35, 2.2, 1), 120]', rotation='=wiggle(0.25, 0.12, 4)', scale={0: 0.3, 2.5: 0.9, 7: 0.5}),
            dict(id='photo', type='image', src='photo.png', parent='rig', position=[0, 0]),
-           dict(id='ball', type='shape', shape='ellipse', size=[30, 30], fill='#ffd60a', position={0: [20, 40], 7: [300, 140]}),
+           dict(id='ball', type='shape', shape='ellipse', size=[30, 30], fill='#ffd60a', position={0: [20, 40], 7: [300, 140], 'ease': 'inOut'}),
            dict(id='hand', type='group', position={3: [140, 90], 4.2: [180, 90]}, **{'in': 3.0, 'out': 4.2}),
            dict(id='doc', type='image', src='doc.png', parent='hand', position=[0, 0], **{'in': 3.0, 'out': 4.2}),
            dict(id='title', type='text', text='KADR', font='Arial', size=24, color='#ffffff', position=[160, 30])]}
@@ -52,6 +52,17 @@ run = lambda *a: subprocess.run([sys.executable, '-m', 'kadr', *a], capture_outp
 md5 = lambda p, s='v:0': [ln.split(',')[-1].strip() for ln in subprocess.run(['ffmpeg', '-v', 'error', '-i', p, '-map', '0:' + s, '-c', 'copy', '-f', 'framemd5', '-'],
                                                                               capture_output=True, text=True).stdout.splitlines() if ln and not ln.startswith('#')]
 OLD, NEW, PAT = (os.path.join(D, n) for n in ('old.mp4', 'new.mp4', 'patched.mp4'))
+
+# a layer's fingerprint: times and the word `ease` stand in one dict (a film with such keys once got no manifest at all),
+# the order they are written in means nothing, and dicts of one kind of key keep the fingerprints of files already made
+ease = {'position': {0: [1, 2], 0.5: [3, 4], 'word:Привет': [5, 6], 'ease': 'inOut'}, 'layers': [{'opacity': {0: 0, 10: 1, 2.5: 0.5, 'ease': 'linear'}}]}
+back = {'layers': [{'opacity': {'ease': 'linear', 2.5: 0.5, 10: 1, 0: 0}}], 'position': {'ease': 'inOut', 'word:Привет': [5, 6], 0.5: [3, 4], 0: [1, 2]}}
+ok('отпечаток слоя с ключами и ease: считается и не зависит от порядка записи', patch._dig(ease, {}) == patch._dig(back, {}))
+slow = json.loads(json.dumps(ease))
+slow['position']['ease'] = 'linear'
+ok('другой ease — другой отпечаток', patch._dig(slow, {}) != patch._dig(ease, {}))
+plain = {'b': 1, 'a': {10: 'x', 2: 'y', 0.5: [1, {'d': 1, 'c': 2}]}}
+ok('отпечатки прежних файлов не изменились', patch._dig(plain, {}) == hashlib.sha1((json.dumps(plain, sort_keys=True, ensure_ascii=False) + '{}').encode()).hexdigest()[:16])
 
 r = run('render', Y, '--gpu', '-o', OLD)
 if r.returncode:

@@ -77,8 +77,16 @@ def _files(film, v):
     return out
 
 
+def _ordered(v):
+    """the same document with its keys in one order: times first, by number, then words. A keyed property has both
+    ({0: 0, 0.5: 1, ease: linear}), and json's own sort_keys cannot compare a number with a word"""
+    if isinstance(v, dict):
+        return {k: _ordered(v[k]) for k in sorted(v, key=lambda k: (0, k, '') if isinstance(k, (int, float)) else (1, 0, str(k)))}
+    return [_ordered(x) for x in v] if isinstance(v, (list, tuple)) else v
+
+
 def _dig(obj, files):
-    return hashlib.sha1((json.dumps(obj, sort_keys=True, default=str, ensure_ascii=False) + json.dumps(files, sort_keys=True)).encode()).hexdigest()[:16]
+    return hashlib.sha1((json.dumps(_ordered(obj), default=str, ensure_ascii=False) + json.dumps(files, sort_keys=True)).encode()).hexdigest()[:16]
 
 
 QUOTED = re.compile(r'''["']([^"']{1,200})["']''')
